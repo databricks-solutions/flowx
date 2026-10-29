@@ -508,3 +508,23 @@ def test_activity_run_denials_warn_and_log_once_per_factory_whatever_the_code(sc
         "Azure answered HTTP 403 AuthorizationFailed for r1-url "
         "(x-ms-request-id req-1, x-ms-correlation-request-id corr-1)"
     ]
+
+
+def test_discover_scope_lists_the_factories_and_their_regions(replay_transport):
+    scanner = AdfScanner(credential=None, days=30, transport=replay_transport(_mapping()))
+    scope = scanner.discover_scope()
+    assert [subscription["subscription_id"] for subscription in scope.subscriptions] == ["SUB", "OTHER"]
+    assert scope.as_dict() == {
+        "subscriptions": 2,
+        "factories": ["demo-factory", "second-factory"],
+        "regions": ["eastus", "westeurope"],
+    }
+    assert scope.problem is None
+
+
+def test_discover_scope_reports_an_empty_scope_as_a_problem(replay_transport):
+    mapping = _mapping(**{"/subscriptions/SUB/providers/Microsoft.DataFactory/factories?": {"value": []}})
+    scope = AdfScanner(credential=None, days=30, transport=replay_transport(mapping)).discover_scope()
+    assert scope.factories == []
+    assert scope.problem is not None
+    assert "No Data Factory factories found" in scope.problem

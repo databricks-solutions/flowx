@@ -52,13 +52,20 @@ class AdapterResult:
         }
 
 
-def run_adapter(args: list[Any], *, cwd: str | Path | None = None, timeout: int = DEFAULT_TIMEOUT) -> AdapterResult:
+def run_adapter(
+    args: list[Any],
+    *,
+    cwd: str | Path | None = None,
+    timeout: int = DEFAULT_TIMEOUT,
+    timeout_variable: str = "FLOWX_MCP_TIMEOUT",
+) -> AdapterResult:
     """Invoke ``python -m flowx.adapter`` with the supplied arguments.
 
     Args:
         args: Adapter subcommand and flags (each item is stringified).
         cwd: Working directory for the subprocess. Defaults to the current one.
         timeout: Seconds before the subprocess is killed.
+        timeout_variable: The setting named in the timeout message, so the user knows what to raise.
 
     Returns:
         The captured :class:`AdapterResult`. When the subprocess runs past *timeout*, the result
@@ -76,7 +83,7 @@ def run_adapter(args: list[Any], *, cwd: str | Path | None = None, timeout: int 
         )
     except subprocess.TimeoutExpired as expired:
         stderr = _as_text(expired.stderr)
-        message = f"Timed out after {timeout} s (FLOWX_MCP_TIMEOUT)."
+        message = f"Timed out after {timeout} s ({timeout_variable})."
         return AdapterResult(
             command=command,
             returncode=None,

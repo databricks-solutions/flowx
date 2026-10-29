@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from flowx.sources.adf.profile import runner
+from flowx.sources.adf.profile.core import ScanScope
 from flowx.sources.adf.profile.models import PipelineCost, ProfileResult
 
 
@@ -173,3 +175,64 @@ def test_no_factories_summary_has_no_empty_pricing_source(tmp_path, monkeypatch,
     out = capsys.readouterr().out
     assert "Profiled 0 pipeline runs over 30 days." in out
     assert "()" not in out
+
+
+def _scanner_with_scope(scope: ScanScope, seen: dict | None = None):
+    class FakeScanner:
+        def __init__(self, **kwargs):
+            pass
+
+        def discover_scope(self, **kwargs):
+            if seen is not None:
+                seen["discover_scope"] = kwargs
+            return scope
+
+        def scan(self, **_kwargs):
+            raise AssertionError("--check must not run the scan")
+
+    return FakeScanner
+
+
+def test_check_prints_the_scope_and_runs_no_scan(tmp_path, monkeypatch, capsys):
+    seen: dict = {}
+    scope = ScanScope(
+        subscriptions=[{"subscription_id": "SUB", "display_name": "Demo"}],
+        factories=[{"name": "f", "location": "West Europe", "subscription_id": "SUB"}],
+    )
+    monkeypatch.setattr(runner, "AdfScanner", _scanner_with_scope(scope, seen))
+    code = runner.main(["--check", "--output-dir", str(tmp_path), "--resource-group", "RG", "--factory-name", "f"])
+    assert code == 0
+    assert json.loads(capsys.readouterr().out) == {"subscriptions": 1, "factories": ["f"], "regions": ["westeurope"]}
+    assert seen["discover_scope"] == {"subscription_id": None, "resource_group": "RG", "factory_name": "f"}
+    assert not (tmp_path / "metadata").exists()
+
+
+def test_check_exits_2_when_the_scope_has_no_factories(tmp_path, monkeypatch, capsys):
+    scope = ScanScope(subscriptions=[{"subscription_id": "SUB", "display_name": "Demo"}], factories=[])
+    monkeypatch.setattr(runner, "AdfScanner", _scanner_with_scope(scope))
+    assert runner.main(["--check", "--output-dir", str(tmp_path)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "No Data Factory factories found" in captured.err
+
+
+def test_check_exits_2_on_an_auth_failure(tmp_path, monkeypatch, capsys):
+    class FailingScanner:
+        def __init__(self, **_kwargs):
+            pass
+
+        def discover_scope(self, **_kwargs):
+            raise runner.ProfileAuthenticationError("no credential found")
+
+    monkeypatch.setattr(runner, "AdfScanner", FailingScanner)
+    assert runner.main(["--check", "--output-dir", str(tmp_path)]) == 2
+    assert "az login" in capsys.readouterr().err
+
+
+def test_check_exits_2_when_the_azure_extra_is_missing(tmp_path, monkeypatch, capsys):
+    def missing(**_kwargs):
+        raise runner.MissingProfileDependencyError("Install it with:  pip install -e '.[azure]'")
+
+    monkeypatch.setattr(runner, "get_credential", missing)
+    assert runner.main(["--check", "--output-dir", str(tmp_path)]) == 2
+    assert ".[azure]" in capsys.readouterr().err

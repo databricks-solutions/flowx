@@ -28,7 +28,7 @@ operation; `parameters` is its keyword-argument dict.
 | `workspace_paths` | `adapter workspace-paths` | Detect workspace paths / hosts |
 | `package` | `adapter package` | Emit the deployable DAB bundle |
 | `migrate` | discover→convert→package | Full non-interactive migration |
-| `profile` | `adapter profile` | Estimate current ADF spend (live Azure scan; needs the `azure` extra) |
+| `profile` / `profile_status` | `adapter profile` | Estimate current ADF spend in the background; poll for the report (live Azure scan; needs the `azure` extra) |
 | `record_results` | `adapter record-results` | Write coverage to a UC table |
 | `install_dashboard` | `adapter install-dashboard` | Publish the coverage dashboard |
 
@@ -91,6 +91,14 @@ The service principal needs Reader and Data Factory Contributor on the subscript
 group it scans, and Cost Management Reader on the subscription (see
 `skills/flowx-profile/sources/adf.md`). Anyone with **Can use** on the app can run `profile` with this
 identity, so grant it only to people who may see these factories' runs and costs.
+
+`profile` runs the scan in the background. Job records and reports are kept in the app service
+principal's workspace home, `/Workspace/Users/<service principal application id>/.flowx/profile_jobs/`
+(one folder per job), so they survive app restarts and a later Genie Code session can collect a
+finished report. The principal can always write there; no grant is needed. Two settings tune it:
+`FLOWX_PROFILE_TIMEOUT` (default 43200 s) stops a scan that runs too long, and
+`FLOWX_PROFILE_CHECK_TIMEOUT` (default 120 s) bounds the setup check `profile` runs before it starts
+the scan. Run locally, the server keeps jobs in `~/.flowx/profile_jobs/`.
 
 **CLI alternative — `deploy.sh`:**
 

@@ -79,6 +79,34 @@ class _PipelineTotals:
         return self.orchestration_cost + self.data_movement_cost + self.pipeline_activity_cost + self.external_cost
 
 
+@dataclass(slots=True, kw_only=True)
+class ScanScope:
+    """The subscriptions and factories a scan would cover, found before any run history is read."""
+
+    subscriptions: list[dict[str, str]]
+    factories: list[dict[str, Any]]
+
+    @property
+    def regions(self) -> list[str]:
+        return list(dict.fromkeys(_region(factory) for factory in self.factories))
+
+    @property
+    def problem(self) -> str | None:
+        """Why there is nothing to scan, or None when the scope has factories."""
+        if not self.subscriptions:
+            return _NO_SUBSCRIPTIONS
+        if not self.factories:
+            return _NO_FACTORIES
+        return None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "subscriptions": len(self.subscriptions),
+            "factories": [factory["name"] for factory in self.factories],
+            "regions": self.regions,
+        }
+
+
 class AdfScanner:
     """Scans ADF live and estimates what its pipeline runs cost over the last `days` days.
 
@@ -110,13 +138,14 @@ class AdfScanner:
             "lastUpdatedBefore": window_end.isoformat(),
         }
 
-    def scan(
+    def discover_scope(
         self,
         *,
         subscription_id: str | None = None,
         resource_group: str | None = None,
         factory_name: str | None = None,
-    ) -> ProfileResult:
+    ) -> ScanScope:
+        """Find the subscriptions and factories in scope; a few calls, so it is quick even for big estates."""
         subscriptions = discovery.list_subscriptions(self._transport, subscription_id)
         factories = [
             factory
@@ -128,8 +157,21 @@ class AdfScanner:
                 factory_name=factory_name,
             )
         ]
+        return ScanScope(subscriptions=subscriptions, factories=factories)
+
+    def scan(
+        self,
+        *,
+        subscription_id: str | None = None,
+        resource_group: str | None = None,
+        factory_name: str | None = None,
+    ) -> ProfileResult:
+        scope = self.discover_scope(
+            subscription_id=subscription_id, resource_group=resource_group, factory_name=factory_name
+        )
+        subscriptions, factories = scope.subscriptions, scope.factories
         subscription_names = {sub["subscription_id"]: sub["display_name"] for sub in subscriptions}
-        regions = list(dict.fromkeys(_region(factory) for factory in factories))
+        regions = scope.regions
         pricing_warnings: list[str] = []
         pricing_by_region = {region: self._resolve_pricing(region, pricing_warnings) for region in regions}
         result = ProfileResult(
@@ -144,10 +186,8 @@ class AdfScanner:
             },
             warnings=pricing_warnings,
         )
-        if not subscriptions:
-            result.warnings.append(_NO_SUBSCRIPTIONS)
-        elif not factories:
-            result.warnings.append(_NO_FACTORIES)
+        if scope.problem:
+            result.warnings.append(scope.problem)
         if not factories:
             return result
 

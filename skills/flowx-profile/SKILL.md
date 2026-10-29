@@ -92,20 +92,46 @@ Scope flags:
 - `--factory-name` narrows to one factory and requires `--resource-group`; using it alone exits with code 2.
 - `--days` sets the window (default 30). ADF keeps pipeline runs for only 45 days. A longer window
   adds no ADF run history but adds Cost Management data. This over-estimates per-run costs.
+- `--check` only checks the setup and the scope: it signs in, lists the subscriptions and factories
+  the scan would cover, prints them as JSON, and exits (0, or 2 if nothing is in scope). It reads no
+  run history, so it takes seconds.
 
-Over MCP (Genie Code), call `flowx(command="profile", parameters={"source": "adf", "output_dir":
-"...", "days": 30, ...})` with the same scope keys (`subscription_id`, `resource_group`,
-`factory_name`). The app needs the Azure deps (deploy it with `source_deps=azure` or
-`SOURCE_DEPS=azure`; see the `setup` skill) and the service principal env vars above; on success the
-result carries the report as `report_md` and `report_csv`.
+### Over MCP (Genie Code)
 
-MCP `profile` is for scoped scans: set `resource_group` and/or `factory_name` and keep `days` small.
-The scan makes about one REST call per pipeline run, so a subscription-wide scan can take hours,
-longer than an MCP call can wait. Run subscription-wide scans from a notebook with
-`python -m flowx.adapter profile ...` (Step 3) instead.
+The app needs the Azure deps (deploy it with `source_deps=azure` or `SOURCE_DEPS=azure`; see the
+`setup` skill) and the service principal env vars above. Over MCP the scan runs **in the background**,
+so it isn't limited by how long an MCP call can wait. The user never sees these calls; map what they
+ask onto them:
 
-If the MCP call runs past `FLOWX_MCP_TIMEOUT` (default 1800 s), it returns `ok: false` with no
-report and a message in `process.stderr` saying how to narrow the scan.
+1. **At the start of any profiling request, look for earlier runs:**
+   `flowx(command="profile_status", parameters={})`. It returns `jobs`: every run whose result hasn't
+   been collected yet, then the 5 most recently collected. If there are uncollected runs, tell the
+   user about them first (scope, status, when they started) before starting anything new.
+2. **To start a scan,** collect the scope (`subscription_id`, `resource_group`, `factory_name`,
+   `days`), then call `flowx(command="profile", parameters={"source": "adf", "resource_group": "...",
+   "days": 30})`. The call first checks the setup: Azure deps, credentials, and that the scope has
+   factories. If it returns `ok: false`, show the user `error` and `process.stderr`; nothing was
+   started. If it returns `status: "running"`, tell the user it's running and what it covers
+   (`scope.factories`, `scope.regions`) and give them the `job_id`.
+3. **While the user waits,** call `flowx(command="profile_status", parameters={"job_id": "...",
+   "wait_seconds": 50})` in a loop. Each call returns as soon as the scan ends, or after 50 s. Between
+   calls, give a one-line progress note (status and `elapsed_s`). Stop when `status` is no longer
+   `running`. If the user leaves, the scan keeps going; a later session picks it up in step 1.
+4. **When it ends:**
+   - `succeeded`: present `report_md` (and offer `report_csv`), plus any `warnings`.
+   - `failed`: show `error` and `process.stderr` and suggest a fix. The user can rerun it as-is with
+     `parameters={"restart_job_id": "<job_id>"}`.
+   - `interrupted`: the app restarted during the scan. **Ask the user** whether to restart it; if
+     they agree, call `profile` with `restart_job_id`. The scope is reused and the scan starts over. If
+     they decline, nothing else is needed.
+
+   Showing a `succeeded`, `failed`, or `interrupted` job marks it as collected, so it drops to the
+   "recently collected" part of the list.
+5. **"What happened to my profile run?"** is step 1, then `profile_status` with the chosen `job_id`.
+
+Only one scan runs at a time. Starting the same scope again returns the running job
+(`already_running: true`); a different scope is refused until it finishes.
+`FLOWX_PROFILE_TIMEOUT` (default 43200 s, 12 h) stops a scan that runs too long.
 
 ## Output
 

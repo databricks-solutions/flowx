@@ -6,7 +6,6 @@ keeping flowx to one tool stays under host tool-count caps such as Genie Code's 
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
 import tempfile
@@ -14,10 +13,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from flowx.mcp import runner
+from flowx.mcp import profile_jobs, runner
 
 
 def _allowed_origins() -> list[str]:
@@ -56,9 +56,11 @@ Typical flow (ADF shown; swap source + source-path for Airflow):
   flowx("inspect", {"report_path": "<output_dir>/.work/translation_report.json"})
   flowx("apply_answers", {"report_path": "...", "answers": ["id=value"], "output_dir": "..."})
   flowx("package", {"output_dir": "...", "catalog": "main", "schema": "default"})
-To estimate current ADF spend (live Azure scan; needs the server's `azure` extra and Azure
-credentials in its environment):
-  flowx("profile", {"source": "adf", "output_dir": "...", "days": 30})
+To estimate current ADF spend (a live Azure scan that runs in the background; needs the server's
+`azure` extra and Azure credentials in its environment):
+  flowx("profile_status", {})                                  # first: runs from earlier sessions
+  flowx("profile", {"source": "adf", "resource_group": "...", "days": 30})   # setup check, then job_id
+  flowx("profile_status", {"job_id": "...", "wait_seconds": 50})           # repeat until not running
 For a reviewed Airflow leaf gap, call `resolve_agentic` with action `prepare`, then `stage` with
 provider-authored candidates, then `apply` with an explicit `accept_gap` allowlist.
 Or run it all at once:
@@ -480,34 +482,47 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
         cleanup()
 
 
-_PROFILE_TIMEOUT_HINT = (
-    "Narrow the scan with resource_group and/or factory_name or fewer days, "
-    "or run it from a notebook with `python -m flowx.adapter profile ...`."
-)
+# Shared by every request: one background scan at a time, with its job state outliving the process.
+_PROFILE_JOBS = profile_jobs.JobRunner()
 
 
 def _cmd_profile(p: dict[str, Any]) -> dict[str, Any]:
-    output_dir = p.get("output_dir", "./flowx_output")
-    args: list[Any] = ["profile", "--source", _source_name(p), "--output-dir", output_dir]
-    for key in ("days", "subscription_id", "resource_group", "factory_name"):
-        if p.get(key):
-            args += [f"--{key.replace('_', '-')}", p[key]]
-    result = runner.run_adapter(args)
-    if result.returncode is None:
-        result = dataclasses.replace(result, stderr=f"{result.stderr}\n{_PROFILE_TIMEOUT_HINT}")
-    out = Path(output_dir)
-    if not result.ok:
-        return _phase_result(result, out)
-    report_paths = [out / "metadata" / "tco" / name for name in ("cost_comparison.md", "cost_comparison.csv")]
-    report_md, report_csv = [runner.read_text(path) for path in report_paths]
-    missing = [str(path) for path, text in zip(report_paths, (report_md, report_csv)) if text is None]
-    if missing:
-        return {
-            **_phase_result(result, out),
-            "ok": False,
-            "error": f"Profile exited 0 but did not write: {', '.join(missing)}",
-        }
-    return _phase_result(result, out, report_md=report_md, report_csv=report_csv)
+    if p.get("restart_job_id"):
+        if p.get("source") or any(p.get(key) for key in profile_jobs.SCOPE_KEYS):
+            raise ValueError(
+                "restart_job_id reruns the saved scope; to change the scope, start a new scan with profile "
+                "(without restart_job_id)."
+            )
+        return _PROFILE_JOBS.start({}, restart_job_id=p["restart_job_id"])
+    if _source_name(p) != "adf":
+        raise ValueError("Profiling is only supported for source 'adf'.")
+    parameters = {"source": _source_name(p), **{key: p[key] for key in profile_jobs.SCOPE_KEYS if p.get(key)}}
+    if "days" in parameters:
+        parameters["days"] = _whole_days(parameters["days"])
+    return _PROFILE_JOBS.start(parameters)
+
+
+def _whole_days(value: Any) -> int:
+    """``days`` as an int; agents send it as a string as often as a number."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"days must be a whole number of days, got {value!r}") from None
+
+
+def _cmd_profile_status(p: dict[str, Any]) -> dict[str, Any]:
+    if not p.get("job_id"):
+        return _PROFILE_JOBS.list_jobs()
+    return _PROFILE_JOBS.status(p["job_id"], wait_seconds=_wait_seconds(p.get("wait_seconds") or 0))
+
+
+def _wait_seconds(value: Any) -> float:
+    """``wait_seconds`` as a non-negative number; agents send it as a string as often as a number."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"wait_seconds must be a number of seconds, got {value!r}") from None
+    return max(0.0, seconds)
 
 
 def _cmd_record_results(p: dict[str, Any]) -> dict[str, Any]:
@@ -543,6 +558,7 @@ _COMMANDS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "package": _cmd_package,
     "migrate": _cmd_migrate,
     "profile": _cmd_profile,
+    "profile_status": _cmd_profile_status,
     "record_results": _cmd_record_results,
     "install_dashboard": _cmd_install_dashboard,
 }
@@ -567,7 +583,7 @@ def build_server() -> FastMCP:
     # structured_output=False: suppress the auto-derived outputSchema (Genie Code rejects tools that
     # declare one); the dict is still returned as JSON text. See "MCP server design notes" in AGENTS.md.
     @mcp.tool(structured_output=False)
-    def flowx(command: str, parameters: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def flowx(command: str, parameters: dict[str, Any] | None = None) -> dict[str, Any]:
         """Run an flowx source→Databricks migration command (source: Azure Data Factory or Apache Airflow).
 
         Call as ``flowx(command="<command>", parameters={...})``. Commands and their
@@ -605,15 +621,23 @@ def build_server() -> FastMCP:
           answers(list of "ID=VALUE"), interactive(bool, default true), lookup_csv — runs
           discover→convert→package, returning the full option schema once (status "needs_input") when
           configuration is available; re-call once with the complete answers to apply (see below).
-        - "profile": source(req: "adf"), output_dir, days(default 30), subscription_id, resource_group,
-          factory_name (only with resource_group) — live Azure scan estimating current ADF spend; returns
-          ``report_md`` and ``report_csv`` (metadata/tco/cost_comparison.md / .csv). Needs the server's
-          ``azure`` extra (else exit 2 with an install hint in ``process.stderr``) and Azure credentials
-          in its environment (AZURE_CLIENT_ID / AZURE_CLIENT_SECRET / AZURE_TENANT_ID). Use it for
-          scoped scans (set resource_group and/or factory_name, keep days small); run
-          subscription-wide scans from a notebook, since they can outlast an MCP call. On timeout it
-          returns ok false, ``process.returncode`` null, no report, and a message in ``process.stderr``
-          saying how to narrow the scan.
+        - "profile": source(req: "adf"), days(default 30), subscription_id, resource_group,
+          factory_name (only with resource_group); or restart_job_id alone, to rerun a failed or
+          interrupted job with its saved scope. Starts a live Azure scan estimating current ADF spend
+          **in the background**. It first checks the setup (the server's ``azure`` extra, Azure
+          credentials AZURE_CLIENT_ID / AZURE_CLIENT_SECRET / AZURE_TENANT_ID, a scope with factories)
+          and returns ``ok: false`` with ``process.stderr`` if that fails; otherwise ``{job_id,
+          status: "running", scope: {subscriptions, factories, regions}}``. One scan runs at a time;
+          starting the same scope again returns the running job (``already_running``).
+          ``output_dir`` is ignored: profile_status returns the report; nothing is written to output_dir.
+        - "profile_status": job_id, wait_seconds (capped at 50). With job_id: the job's ``status``
+          ("running" | "succeeded" | "failed" | "interrupted"); ``wait_seconds`` holds the call until
+          the job ends or the wait runs out. "succeeded" returns ``report_md`` and ``report_csv``
+          (cost_comparison.md / .csv); "failed" returns ``error`` and ``process``; "interrupted" means
+          the server restarted mid-scan (it is returned with a restart hint and counts as collected), so
+          ask the user before restarting it with "profile" restart_job_id. Without job_id: ``jobs``,
+          every run whose result no agent has collected yet, then the 5 most recently collected.
+          Call it at the start of a session, before starting a scan.
         - "record_results": output_dir(req), results_table(req: catalog.schema.table), warehouse_id.
         - "install_dashboard": results_table(req), warehouse_id, dashboard_name, parent_path.
 
@@ -669,7 +693,8 @@ def build_server() -> FastMCP:
         if handler is None:
             return {"ok": False, "error": f"Unknown command {command!r}. Valid commands: {', '.join(_COMMANDS)}."}
         try:
-            return handler(parameters or {})
+            # FastMCP runs a sync tool on the event loop; long commands and wait_seconds would block every request.
+            return await anyio.to_thread.run_sync(handler, parameters or {})
         except KeyError as missing:
             return {"ok": False, "error": f"Missing required parameter {missing} for command {command!r}."}
         except ValueError as error:

@@ -48,3 +48,12 @@ def test_profile_requires_source(capsys):
     code = adapter_main.main(["profile"])
     assert code == 2
     assert "--source is required" in capsys.readouterr().err
+
+
+def test_profile_forwards_check_to_the_runner(monkeypatch):
+    captured = {}
+    import flowx.sources.adf.profile.runner as runner
+
+    monkeypatch.setattr(runner, "main", lambda argv: captured.setdefault("argv", argv) and 0)
+    adapter_main.main(["profile", "--source", "adf", "--check", "--resource-group", "RG"])
+    assert captured["argv"] == ["--check", "--resource-group", "RG"]

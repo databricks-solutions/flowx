@@ -73,9 +73,10 @@ the MCP tool has no `extract` command yet.
 
 A separate, standalone **Profile** phase (`python -m flowx.adapter profile --source adf`, ADF only)
 estimates current ADF spend from a live Azure scan and writes `metadata/tco/cost_comparison.{csv,md}`
-(overwritten each run). It needs the optional `azure` extra (`pip install -e '.[azure]'`, or
-`pip install 'azure-identity>=1.17'` in the plugin venv) and Azure credentials
-(`az login` locally; a service principal via env vars on Genie Code / CI). It never reads
+(overwritten each run). Over MCP it runs in the background (`profile` starts it, `profile_status` polls
+and returns the report); see `mcp/profile_jobs.py`. The phase needs the optional `azure` extra
+(`pip install -e '.[azure]'`, or `pip install 'azure-identity>=1.17'` in the plugin venv) and Azure
+credentials (`az login` locally; a service principal via env vars on Genie Code / CI). It never reads
 `metadata/inventory.json`.
 
 ### Key Patterns
@@ -109,6 +110,7 @@ estimates current ADF spend from a live Azure scan and writes `metadata/tco/cost
 | `reporting/dashboard.py` | Installs + publishes an AI/BI coverage dashboard over the results table                                                                                       |
 | `sources/adf/extract/` | Live ADF extraction (`core.py`, self-contained and inlined into the generated notebook), export/path checks (`layout.py`), notebook rendering (`notebook.py`) |
 | `sources/adf/profile/` | Live ADF scanning and cost estimation for the `profile` phase (requires optional `azure` extra; Azure deps imported lazily)                                   |
+| `mcp/profile_jobs.py` | Background MCP profile scans: job store (workspace home on a Databricks App, `~/.flowx` locally), setup check, one scan at a time                              |
 
 ## Activity Types
 
@@ -246,3 +248,13 @@ only one-line pointers):
   proxy the SDK sees the workspace `Origin` and a proxied `Host: localhost:<port>`, so its Host/Origin
   allowlist misfires (403/421) while adding nothing on top of the proxy's authentication. Browser
   CORS is a separate concern configured via `FLOWX_ALLOWED_ORIGINS`.
+- **Profile jobs: `interrupted` is derived, never stored** (`profile_jobs.effective_status`) — every
+  server process gets a random `INSTANCE_ID` and stamps it on the jobs it starts. A job still marked
+  running under another id belongs to a process that died (an app restart or redeploy), since a scan
+  can't outlive the process that runs it. Storing "interrupted" would need a writer that runs at
+  shutdown, which a killed container doesn't have. Local stdio servers each have their own id but
+  share `~/.flowx/profile_jobs`, so a job under another id still reads as running when its recorded
+  host is this machine and its recorded pid is alive.
+- **The `flowx` tool is `async` and runs the handler on a worker thread** (`anyio.to_thread.run_sync`) —
+  FastMCP runs a sync tool inline on the event loop, so a long command or `profile_status` with
+  `wait_seconds` would block every other request to the single-process hosted app.
