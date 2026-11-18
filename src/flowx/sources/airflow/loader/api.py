@@ -34,7 +34,7 @@ from flowx.sources.airflow.loader.dag_discovery import (
 )
 from flowx.sources.airflow.loader.lowering import _load_airflow_module
 from flowx.sources.airflow.loader.reconcile import pause_unfinished_schedule
-from flowx.sources.airflow.loader.visitor import _DagVisitor
+from flowx.sources.airflow.loader.visitor import DagVisitor
 from flowx.sources.airflow.source_tree import source_files
 from flowx.utils import to_lowercase_key
 
@@ -86,7 +86,16 @@ def load_airflow_dag_results(
     source_file: str | None = None,
     source_root: Path | None = None,
 ) -> list[AirflowDiscoveryResult]:
-    """Parses every DAG into current IR and its shared source graph in one capture pass."""
+    """Parses every DAG into current IR and its shared source graph in one capture pass.
+
+    Args:
+        dag_path: Python file containing one or more Airflow DAG declarations.
+        dbt_mode: dbt-factory render mode, either ``"static"`` or ``"pydabs"``.
+        source_file: Stable source label stored in discovery metadata. Defaults to the file name.
+
+    Returns:
+        One paired pipeline and source graph for each DAG declaration in the file.
+    """
     results = _load_airflow_dag_results(
         dag_path,
         dbt_mode=dbt_mode,
@@ -140,7 +149,7 @@ def _load_airflow_dag_results(
         audit = source_audit.audit_module(
             isolated, target_dag_variable=declaration.target_dag_variable, other_dag_variables=other_dag_variables
         )
-        visitor = _DagVisitor(
+        visitor = DagVisitor(
             isolated, target_dag_variable=declaration.target_dag_variable, other_dag_variables=other_dag_variables
         )
         visitor.dag_file = dag_path.absolute()
@@ -232,7 +241,17 @@ def load_discovery_results(
     dbt_mode: str = "static",
     exclude_dags: set[str] | None = None,
 ) -> list[AirflowDiscoveryResult]:
-    """Loads Airflow DAGs into paired Pipeline IR and shared source graphs."""
+    """Loads Airflow DAGs into paired Pipeline IR and shared source graphs.
+
+    Args:
+        source_path: A DAG Python file or directory searched recursively for DAG files.
+        pipeline: Optional DAG identifier used to select one pipeline.
+        dbt_mode: dbt-factory render mode, either ``"static"`` or ``"pydabs"``.
+        exclude_dags: DAG identifiers retained in reporting but excluded from migration output.
+
+    Returns:
+        Paired pipeline and source-graph results after filtering and exclusion rewrites.
+    """
     root = source_path if source_path.is_dir() else source_path.parent
     results = [
         result
