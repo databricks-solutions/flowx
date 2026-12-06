@@ -261,3 +261,56 @@ Accepted risks:
   because the Blob Events trigger fixture needs it. An approved run could use it to send that group's storage
   events to a webhook outside Azure. The events only describe test resources in that group, and approval is the
   guard.
+
+## Long-lived ADF factories
+
+The `azure-sandbox-field-eng` subscription is wiped on the first and third Sunday of each month, whatever the
+tags say. `.github/workflows/adf-factories.yml` runs nightly at 06:00 UTC, and can also be started by hand. It
+runs `.github/scripts/ensure-adf-factories.sh`, which recreates the factories listed in `.github/adf-factories.json`
+if they are missing. This workflow is separate from the ephemeral suite above.
+
+For each factory, the script checks that it exists, that its GitHub `repoConfiguration` matches the config, and
+that its object counts match `counts`. A healthy factory is left alone. Otherwise the script clones the factory's
+`repo` at `branch` and creates the resource group and factory, with tags and a system-assigned managed identity.
+It then deploys the objects into live mode in this order: integration runtimes, linked services, datasets, data
+flows, pipelines, triggers. Objects that depend on another object of the same type are retried on the next pass.
+Triggers are created Stopped, and the script never starts a trigger or runs a pipeline. If one factory fails, the
+script still processes the others, then exits non-zero. A recreated factory gets a new managed-identity principal
+ID, so grant its Key Vault or storage access again. Linked services that carry an `encryptedCredential` need their
+secret re-entered, because only the factory that encrypted it can decrypt it.
+
+The script uses whatever `az` login is active. To run it locally:
+
+```shell
+az login
+.github/scripts/ensure-adf-factories.sh
+```
+
+The workflow signs in with OIDC. It uses no client secret and has `permissions: id-token: write`. It needs:
+
+| Name                    | Kind     | Value                                                                    |
+|-------------------------|----------|--------------------------------------------------------------------------|
+| `AZURE_CLIENT_ID`       | variable | Application (client) ID of the `flowx-adf-nightly` app registration       |
+| `AZURE_TENANT_ID`       | variable | Entra tenant ID                                                          |
+| `AZURE_SUBSCRIPTION_ID` | variable | Sandbox subscription ID                                                  |
+| `ADF_REPOS_TOKEN`       | secret   | Fine-grained GitHub token with `contents: read` on the private ADF repos |
+
+To set up the Azure identity once:
+
+```shell
+app_id=$(az ad app create --display-name flowx-adf-nightly --query appId -o tsv)
+az ad sp create --id "$app_id"
+az ad app federated-credential create --id "$app_id" --parameters '{
+  "name": "flowx-main", "issuer": "https://token.actions.githubusercontent.com",
+  "subject": "repo:databricks-solutions/flowx:ref:refs/heads/main", "audiences": ["api://AzureADTokenExchange"]}'
+az role assignment create --assignee "$app_id" --role Contributor \
+  --scope "/subscriptions/$(az account show --query id -o tsv)"
+gh variable set AZURE_CLIENT_ID --body "$app_id"
+gh variable set AZURE_TENANT_ID --body "$(az account show --query tenantId -o tsv)"
+gh variable set AZURE_SUBSCRIPTION_ID --body "$(az account show --query id -o tsv)"
+gh secret set ADF_REPOS_TOKEN
+```
+
+The role is assigned at subscription scope because the sweep deletes the resource group, and a role assigned on
+the group would be deleted with it. The federated subject trusts only `main`, so a `workflow_dispatch` run from
+any other branch fails at sign-in.

@@ -1,0 +1,44 @@
+{
+  "resource_group": "flowx-rg",
+  "location": "eastus",
+  "lifetime_days": 30,
+  "tags": {
+    "owner": "gregory.hansen@databricks.com",
+    "createdBy": "fe-cloudtools",
+    "purpose": "flowx-integration-tests"
+  },
+  "factories": [
+    {
+      "name": "flowx-adf",
+      "purpose": "flowx-integration-tests",
+      "repo": "ghanse/adf-test-repo",
+      "branch": "dev",
+      "collaboration_branch": "dev",
+      "root": "/",
+      "counts": {
+        "integrationRuntime": 1,
+        "linkedService": 11,
+        "dataset": 34,
+        "dataflow": 2,
+        "pipeline": 43,
+        "trigger": 5
+      }
+    },
+    {
+      "name": "flowx-demo-adf",
+      "purpose": "flowx-demo",
+      "repo": "ghanse/flowx-demo",
+      "branch": "dev",
+      "collaboration_branch": "dev",
+      "root": "/",
+      "counts": {
+        "integrationRuntime": 0,
+        "linkedService": 2,
+        "dataset": 0,
+        "dataflow": 0,
+        "pipeline": 1,
+        "trigger": 0
+      }
+    }
+  ]
+}
