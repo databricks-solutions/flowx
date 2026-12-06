@@ -270,11 +270,12 @@ runs `.github/scripts/ensure-adf-factories.sh`, which recreates the factories li
 if they are missing. This workflow is separate from the ephemeral suite above.
 
 For each factory, the script checks that it exists, that its GitHub `repoConfiguration` matches the config, and
-that its object counts match `counts`. A healthy factory is left alone. Otherwise the script clones the factory's
+that its object counts match `counts`, and that every trigger is Stopped. A healthy factory is left alone. Otherwise the script clones the factory's
 `repo` at `branch` and creates the resource group and factory, with tags and a system-assigned managed identity.
 It then deploys the objects into live mode in this order: integration runtimes, linked services, datasets, data
 flows, pipelines, triggers. Objects that depend on another object of the same type are retried on the next pass.
-Triggers are created Stopped, and the script never starts a trigger or runs a pipeline. If one factory fails, the
+The script stops any running trigger before updating it and checks that every trigger is Stopped after the
+deploy. It never starts a trigger or runs a pipeline. If one factory fails, the
 script still processes the others, then exits non-zero. A recreated factory gets a new managed-identity principal
 ID, so grant its Key Vault or storage access again. Linked services that carry an `encryptedCredential` need their
 secret re-entered, because only the factory that encrypted it can decrypt it.
@@ -295,6 +296,9 @@ The workflow signs in with OIDC. It uses no client secret and has `permissions: 
 | `AZURE_SUBSCRIPTION_ID` | variable | Sandbox subscription ID                                                  |
 | `ADF_REPOS_TOKEN`       | secret   | Fine-grained GitHub token with `contents: read` on the private ADF repos |
 
+The script hands `ADF_REPOS_TOKEN` to `git` through a credential helper that reads it from the environment, so
+the token never appears in a command line, a clone URL, or the clone's `.git/config`.
+
 To set up the Azure identity once:
 
 ```shell
@@ -303,14 +307,32 @@ az ad sp create --id "$app_id"
 az ad app federated-credential create --id "$app_id" --parameters '{
   "name": "flowx-main", "issuer": "https://token.actions.githubusercontent.com",
   "subject": "repo:databricks-solutions/flowx:ref:refs/heads/main", "audiences": ["api://AzureADTokenExchange"]}'
-az role assignment create --assignee "$app_id" --role Contributor \
-  --scope "/subscriptions/$(az account show --query id -o tsv)"
+subscription=$(az account show --query id -o tsv)
+az role definition create --role-definition "$(jq -n --arg scope "/subscriptions/$subscription" '{
+  Name: "flowx-adf-nightly-deployer",
+  Description: "Recreates the long-lived flowx ADF factories and stops their triggers.",
+  Actions: [
+    "Microsoft.Resources/subscriptions/resourceGroups/read",
+    "Microsoft.Resources/subscriptions/resourceGroups/write",
+    "Microsoft.DataFactory/factories/read", "Microsoft.DataFactory/factories/write",
+    "Microsoft.DataFactory/factories/integrationruntimes/read", "Microsoft.DataFactory/factories/integrationruntimes/write",
+    "Microsoft.DataFactory/factories/linkedServices/read", "Microsoft.DataFactory/factories/linkedServices/write",
+    "Microsoft.DataFactory/factories/datasets/read", "Microsoft.DataFactory/factories/datasets/write",
+    "Microsoft.DataFactory/factories/dataflows/read", "Microsoft.DataFactory/factories/dataflows/write",
+    "Microsoft.DataFactory/factories/pipelines/read", "Microsoft.DataFactory/factories/pipelines/write",
+    "Microsoft.DataFactory/factories/triggers/read", "Microsoft.DataFactory/factories/triggers/write",
+    "Microsoft.DataFactory/factories/triggers/stop/action"],
+  AssignableScopes: [$scope]}')"
+az role assignment create --assignee "$app_id" --role flowx-adf-nightly-deployer --scope "/subscriptions/$subscription"
 gh variable set AZURE_CLIENT_ID --body "$app_id"
 gh variable set AZURE_TENANT_ID --body "$(az account show --query tenantId -o tsv)"
-gh variable set AZURE_SUBSCRIPTION_ID --body "$(az account show --query id -o tsv)"
+gh variable set AZURE_SUBSCRIPTION_ID --body "$subscription"
 gh secret set ADF_REPOS_TOKEN
 ```
 
-The role is assigned at subscription scope because the sweep deletes the resource group, and a role assigned on
-the group would be deleted with it. The federated subject trusts only `main`, so a `workflow_dispatch` run from
+The app gets only the custom `flowx-adf-nightly-deployer` role, never Contributor. Its actions are exactly what
+the script calls: read and create the resource group, read and write factories and each object type it deploys,
+and stop triggers. It cannot delete anything or start a trigger or pipeline run. If the script gains a new `az`
+call, add the matching action with `az role definition update`. The role is assigned at subscription scope because
+the sweep deletes the resource group, and a role assigned on the group would be deleted with it. The federated subject trusts only `main`, so a `workflow_dispatch` run from
 any other branch fails at sign-in.

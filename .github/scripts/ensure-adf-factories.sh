@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Recreates the long-lived ADF factories listed in .github/adf-factories.json when the sandbox sweep removes them.
-# Uses the ambient az login. Never starts triggers or runs pipelines.
+# Uses the ambient az login. Stops any running trigger and never starts one or runs a pipeline.
 set -euo pipefail
 
 config=${ADF_FACTORIES_CONFIG:-$(dirname "$0")/../adf-factories.json}
@@ -19,14 +19,21 @@ rg_url="https://management.azure.com/subscriptions/${subscription}/resourceGroup
 
 tags() { jq -c --arg purpose "$1" --arg date "$delete_after" '.tags + {purpose: $purpose, deleteAfter: $date, removeAfter: $date}' "$config"; }
 
-count() {
-  local url="$1?api-version=${api}" total=0 page
+list() {
+  local url="$1?api-version=${api}" page
   while [[ -n "$url" ]]; do
     page=$(az rest --method get --url "$url" -o json)
-    total=$((total + $(jq '.value | length' <<<"$page")))
+    jq -c '.value[]' <<<"$page"
     url=$(jq -r '.nextLink // empty' <<<"$page")
   done
-  echo "$total"
+}
+
+stop_triggers() {
+  local url=$1 name
+  while IFS= read -r name; do
+    az rest --method post --url "${url}/triggers/${name}/stop?api-version=${api}" -o none
+    log "stopped trigger ${name}"
+  done < <(list "${url}/triggers" | jq -r 'select(.properties.runtimeState != "Stopped") | .name')
 }
 
 healthy() {
@@ -36,14 +43,14 @@ healthy() {
     return 1
   for pair in $types; do
     want=$(jq -r --arg type "${pair%%:*}" '.counts[$type] // 0' <<<"$spec")
-    [[ "$(count "${url}/${pair##*:}")" == "$want" ]] || return 1
+    [[ "$(list "${url}/${pair##*:}" | jq -s length)" == "$want" ]] || return 1
   done
+  list "${url}/triggers" | jq -se 'all(.properties.runtimeState == "Stopped")' >/dev/null
 }
 
 clone() {
-  local repo=$1 branch=$2 dest=$3 url="https://github.com/$1.git"
-  [[ -z "${ADF_REPOS_TOKEN:-}" ]] || url="https://x-access-token:${ADF_REPOS_TOKEN}@github.com/${repo}.git"
-  git clone --quiet --depth 1 --branch "$branch" "$url" "$dest"
+  local helper='!f() { echo username=x-access-token; echo "password=${ADF_REPOS_TOKEN:-}"; }; f'
+  git -c credential.helper= -c credential.helper="$helper" clone --quiet --depth 1 --branch "$2" "https://github.com/$1.git" "$3"
 }
 
 deploy_type() {
@@ -77,16 +84,18 @@ ensure_factory() {
   fi
   log "restoring ${name}"
   checkout=$(mktemp -d)
+  trap "rm -rf '${checkout}'" EXIT
   clone "$(jq -r .repo <<<"$spec")" "$(jq -r .branch <<<"$spec")" "$checkout" || die "could not clone $(jq -r .repo <<<"$spec")"
   az rest --method put --url "${url}?api-version=${api}" -o none --body "$(jq -nc --arg location "$location" \
     --argjson tags "$(tags "$(jq -r .purpose <<<"$spec")")" --argjson repo "$repo" \
     '{location: $location, tags: $tags, identity: {type: "SystemAssigned"}, properties: {repoConfiguration: $repo}}')"
+  stop_triggers "$url"
   root="${checkout}$(jq -r '.root | rtrimstr("/")' <<<"$spec")"
   for pair in $types; do
     [[ ! -d "${root}/${pair%%:*}" ]] || deploy_type "${url}/${pair##*:}" "${root}/${pair%%:*}"
   done
-  rm -rf "$checkout"
-  healthy "$spec" "$url" "$repo" || die "${name} object counts do not match ${config} after deploy"
+  stop_triggers "$url"
+  healthy "$spec" "$url" "$repo" || die "${name} does not match ${config} or has a running trigger after deploy"
   log "${name} restored"
 }
 

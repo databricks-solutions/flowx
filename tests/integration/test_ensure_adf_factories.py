@@ -35,12 +35,23 @@ if [[ "$method" == put ]]; then
   if [[ "$url" != */factories/* ]]; then exit 0; fi
   if [[ "$path" != */* ]]; then printf '%s' "$body" > "$STATE/factory-$path"; exit 0; fi
   name=${path##*/}
+  collection=${path%/*}
+  if grep -qx "$name" "$STATE/${collection//\\//_}.started" 2>/dev/null; then
+    echo "cannot update a started trigger" >&2; exit 1
+  fi
   if [[ " ${STUB_ALWAYS_FAIL:-} " == *" $name "* ]]; then echo "reference not found" >&2; exit 1; fi
   if [[ -n "${STUB_NEEDS:-}" && "$name" == "${STUB_NEEDS%%:*}" ]] && ! grep -q "/${STUB_NEEDS##*:}?" "$CALL_LOG"; then
     echo "referenced object not found" >&2; exit 1
   fi
-  collection=${path%/*}
-  printf '%s\\n' "$name" >> "$STATE/${collection//\//_}"
+  printf '%s\\n' "$name" >> "$STATE/${collection//\\//_}"
+  exit 0
+fi
+if [[ "$method" == post && "$path" == */stop ]]; then
+  trigger=${path%/stop}
+  collection=${trigger%/*}
+  started="$STATE/${collection//\\//_}.started"
+  grep -vx "${trigger##*/}" "$started" > "$started.next" || true
+  mv "$started.next" "$started"
   exit 0
 fi
 if [[ "$method" == get ]]; then
@@ -48,9 +59,12 @@ if [[ "$method" == get ]]; then
     [[ -f "$STATE/factory-$path" ]] || exit 3
     jq '{properties: {repoConfiguration: .properties.repoConfiguration}}' "$STATE/factory-$path"
   else
-    file="$STATE/${path//\//_}"
+    file="$STATE/${path//\\//_}"
     names=$([[ -f "$file" ]] && sort -u "$file" || true)
-    jq -Rn '{value: [inputs | select(length > 0) | {name: .}]}' <<<"$names"
+    started=$([[ -f "$file.started" ]] && cat "$file.started" || true)
+    jq -Rn --arg started "$started" '($started | split("\\n")) as $running
+      | {value: [inputs | select(length > 0)
+        | {name: ., properties: {runtimeState: (if IN($running[]; .) then "Started" else "Stopped" end)}}]}' <<<"$names"
   fi
   exit 0
 fi
@@ -68,7 +82,11 @@ exit 93
 """
 GIT_STUB = """#!/usr/bin/env bash
 set -euo pipefail
+echo "git $*" >> "$CALL_LOG"
+helper=''
+while [[ "$1" == -c ]]; do helper=${2#credential.helper=}; shift 2; done
 [[ "$1" == clone ]] || exit 94
+[[ -z "$helper" ]] || sh -c "${helper#!}" helper get > "$STATE/credential"
 destination=${@: -1}
 url=${@: -2:1}
 repository=$(basename "$url" .git)
@@ -173,6 +191,39 @@ def test_healthy_factories_are_left_alone(harness: dict[str, Path]) -> None:
     assert not [call for call in _calls(harness) if call.startswith(("put ", "clone "))]
 
 
+def test_started_triggers_are_stopped_before_update_and_verified(harness: dict[str, Path]) -> None:
+    """A trigger someone started makes the factory unhealthy, and the restore stops it before redeploying it."""
+    _run(harness)
+    (harness["state"] / "fixture-adf_triggers.started").write_text("tr_one\n", encoding="utf-8")
+    harness["log"].unlink()
+
+    result = _run(harness, STUB_GROUP_EXISTS="true")
+
+    assert result.returncode == 0, result.stderr
+    assert "restoring fixture-adf" in result.stdout
+    assert "stopped trigger tr_one" in result.stdout
+    assert "demo-adf is healthy" in result.stdout
+    calls = _calls(harness)
+    stop = calls.index(next(call for call in calls if call.startswith("post ") and "/triggers/tr_one/stop" in call))
+    update = calls.index(next(call for call in calls if call.startswith("put ") and "/triggers/tr_one?" in call))
+    assert stop < update
+    assert (harness["state"] / "fixture-adf_triggers.started").read_text(encoding="utf-8") == ""
+
+
+def test_repository_token_never_appears_in_commands_or_clone_url(harness: dict[str, Path]) -> None:
+    """The token reaches git only through the credential helper's environment, never its arguments or remote URL."""
+    token = "ghp_secret-token-value"
+
+    result = _run(harness, ADF_REPOS_TOKEN=token)
+
+    assert result.returncode == 0, result.stderr
+    assert token not in harness["log"].read_text(encoding="utf-8")
+    assert token not in result.stdout + result.stderr
+    assert "clone https://github.com/owner/fixture-repo.git" in _calls(harness)
+    credential = (harness["state"] / "credential").read_text(encoding="utf-8")
+    assert credential == f"username=x-access-token\npassword={token}\n"
+
+
 def test_objects_that_reference_later_objects_are_retried(harness: dict[str, Path]) -> None:
     """A linked service that needs another one deployed first succeeds on the next pass."""
     result = _run(harness, STUB_NEEDS="ls_child:ls_parent")
@@ -182,15 +233,18 @@ def test_objects_that_reference_later_objects_are_retried(harness: dict[str, Pat
 
 
 def test_one_broken_factory_does_not_block_the_other(harness: dict[str, Path]) -> None:
-    """A missing source repository fails the run but the other factory is still restored."""
+    """A missing source repository fails the run, the other factory is still restored, and no checkout is left."""
     shutil.rmtree(harness["fixtures"] / "fixture-repo")
+    temporary = harness["state"].parent / "tmp"
+    temporary.mkdir()
 
-    result = _run(harness)
+    result = _run(harness, TMPDIR=str(temporary))
 
     assert result.returncode == 1
     assert "could not clone owner/fixture-repo" in result.stderr
     assert not (harness["state"] / "factory-fixture-adf").exists()
     assert "demo-adf restored" in result.stdout
+    assert not list(temporary.iterdir())
 
 
 def test_objects_that_never_deploy_fail_instead_of_looping(harness: dict[str, Path]) -> None:
