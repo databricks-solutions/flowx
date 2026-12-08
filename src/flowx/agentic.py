@@ -16,22 +16,45 @@ import re
 import shutil
 import tempfile
 import textwrap
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from flowx.ir_serde import pipeline_to_dict
-from flowx.sources.airflow.loader import load_pipelines
+from flowx.sources.airflow.loader import discover_dags, load_pipelines
 
 CONTRACT_VERSION = "1"
 PROVIDER_NAME = "airflow-to-dabs"
 PROVIDER_REPOSITORY = "https://github.com/park-peter/airflow-to-dabs"
 AGENTIC_SOURCE_REPRODUCIBILITY_EXIT_CODE = 3
+# The review counts package writes under metadata/agentic/ for the report it packaged.
+REVIEW_COUNTS_FILE = "review_counts.json"
 _PROVIDER_MANIFEST_PATH = PurePosixPath("providers/flowx-gap-resolver/provider.json")
 _PROVIDER_PIN_FIELD = "flowx_pin"
 
 _ALLOWED_REPLACEMENT_KINDS = ("notebook", "sql", "spark_python")
-_STRUCTURAL_OPERATOR_MARKERS = ("branch", "shortcircuit", "taskgroup", "subdag")
+# Airflow operators and decorators that choose which downstream tasks run, or group tasks, which a single leaf
+# replacement cannot express.
+_STRUCTURAL_OPERATORS = frozenset(
+    {
+        "BaseBranchOperator",
+        "BranchDateTimeOperator",
+        "BranchDayOfWeekOperator",
+        "BranchExternalPythonOperator",
+        "BranchPythonOperator",
+        "BranchPythonVirtualenvOperator",
+        "BranchSQLOperator",
+        "ShortCircuitOperator",
+        "SubDagOperator",
+        "TaskGroup",
+        "@task.branch",
+        "@task.branch_external_python",
+        "@task.branch_virtualenv",
+        "@task.short_circuit",
+        "@task_group",
+    }
+)
 _GRAPH_PATCH_FINDING_CODES = {
     "excluded_dag_reference",
     "taskflow_mapped_output_unavailable",
@@ -128,56 +151,74 @@ def airflow_agentic_gap_total(report: dict[str, Any], *, minimum: int = 0) -> in
     return max(total, minimum)
 
 
+def _included_airflow_pipelines(report: Any) -> list[dict[str, Any]]:
+    """Returns the pipelines of a report that are migrated, or none when the report is not canonical."""
+    try:
+        pipelines = _pipeline_list(report)
+    except AgenticContractError:
+        return []
+    return [pipeline for pipeline in pipelines if pipeline.get("migration_status", "included") != "excluded"]
+
+
+def _potential_leaf_gaps(
+    pipelines: list[dict[str, Any]], reason: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    """Classifies operator placeholders when prepare could not run, from their operators and findings alone.
+
+    Returns the gaps that look leaf-resolvable, the structural ones, and the finding fingerprints both cover.
+    The leaf-looking ones carry no fingerprint-bound envelope, so they cannot be staged until prepare runs.
+    """
+    potential: list[dict[str, Any]] = []
+    structural: list[dict[str, Any]] = []
+    covered: set[str] = set()
+    for pipeline in pipelines:
+        pipeline_findings = [item for item in pipeline.get("not_translatable") or [] if isinstance(item, dict)]
+        by_capture: dict[str, list[dict[str, Any]]] = {}
+        for item in pipeline_findings:
+            capture_id = (item.get("details") or {}).get("capture_id")
+            if capture_id:
+                by_capture.setdefault(capture_id, []).append(item)
+        for finding in pipeline_findings:
+            details = finding.get("details") or {}
+            operator = details.get("operator")
+            if finding.get("code") != "operator_placeholder" or not isinstance(operator, str) or not operator:
+                continue
+            related = by_capture.get(details.get("capture_id") or "", [finding])
+            capability = _required_capability(operator, related)
+            covered.update(str(other.get("fingerprint")) for other in related)
+            (structural if capability else potential).append(
+                {
+                    "gap_id": finding.get("fingerprint"),
+                    "operator": operator,
+                    "pipeline_name": str(pipeline.get("name", "")),
+                    "required_capability": capability,
+                    "prepare_unavailable": reason,
+                    "resolution_support": "prepare_unavailable",
+                }
+            )
+    return potential, structural, covered
+
+
 def classify_airflow_gaps(
     report: Any,
     prepared_gaps: list[dict[str, Any]],
     *,
     prepare_unavailable: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Classifies reconciled Airflow findings against the v1 leaf-resolution contract."""
-    pipelines = report.get("pipelines") if isinstance(report, dict) else None
-    if not isinstance(pipelines, list):
-        pipelines = [report] if isinstance(report, dict) else []
-    findings: list[tuple[str, dict[str, Any]]] = []
+    """Classifies reconciled Airflow findings against the v1 leaf-resolution contract.
+
+    ``eligible_gaps`` are prepared envelopes an agent can stage, ``structural_gaps`` need graph or task-policy
+    work, and ``unsupported_gaps`` are source semantics outside leaf replacement. When *prepare_unavailable*
+    gives the reason prepare could not run, gaps that look leaf-resolvable are returned as
+    ``potential_leaf_gaps`` instead, since nothing can be staged against them yet.
+    """
+    pipelines = _included_airflow_pipelines(report)
+    potential: list[dict[str, Any]] = []
     eligible: list[dict[str, Any]] = []
     structural: list[dict[str, Any]] = []
     bound_fingerprints: set[str] = set()
-    for pipeline in pipelines:
-        if not isinstance(pipeline, dict) or pipeline.get("migration_status", "included") == "excluded":
-            continue
-        pipeline_name = str(pipeline.get("name", ""))
-        if prepare_unavailable:
-            pipeline_findings = [item for item in pipeline.get("not_translatable") or [] if isinstance(item, dict)]
-            by_capture: dict[str, list[dict[str, Any]]] = {}
-            for item in pipeline_findings:
-                capture_id = (item.get("details") or {}).get("capture_id")
-                if capture_id:
-                    by_capture.setdefault(capture_id, []).append(item)
-            for finding in pipeline_findings:
-                if finding.get("code") != "operator_placeholder":
-                    continue
-                details = finding.get("details") or {}
-                operator = details.get("operator")
-                if not isinstance(operator, str) or not operator:
-                    continue
-                related = by_capture.get(details.get("capture_id") or "", [finding])
-                capability = _required_capability(operator, related)
-                bound_fingerprints.update(str(other.get("fingerprint")) for other in related)
-                (structural if capability else eligible).append(
-                    {
-                        "gap_id": finding.get("fingerprint"),
-                        "operator": operator,
-                        "pipeline_name": pipeline_name,
-                        "required_capability": capability,
-                        "prepare_unavailable": prepare_unavailable,
-                        "resolution_support": "prepare_unavailable",
-                    }
-                )
-        findings.extend(
-            (pipeline_name, finding)
-            for finding in pipeline.get("not_translatable") or []
-            if isinstance(finding, dict) and finding.get("severity") == "gap"
-        )
+    if prepare_unavailable:
+        potential, structural, bound_fingerprints = _potential_leaf_gaps(pipelines, prepare_unavailable)
 
     for gap in prepared_gaps:
         bound_fingerprints.update(str(value) for value in gap.get("finding_fingerprints") or [])
@@ -199,29 +240,34 @@ def classify_airflow_gaps(
         )
 
     unsupported: list[dict[str, Any]] = []
-    for pipeline_name, finding in findings:
-        fingerprint = finding.get("fingerprint")
-        if isinstance(fingerprint, str) and fingerprint in bound_fingerprints:
-            continue
-        code = str(finding.get("code", ""))
-        required_capability = airflow_finding_required_capability({code})
-        classified_finding = {
-            "gap_id": fingerprint,
-            "pipeline_name": pipeline_name,
-            "code": code,
-            "message": str(finding.get("message", "")),
-            "source_span": {key: finding.get(key, 0) for key in ("line", "column", "end_line", "end_column")},
-            "details": finding.get("details") or {},
-            "resolution_support": "unsupported_by_leaf_contract",
-            "required_capability": required_capability or "source_semantics",
-        }
-        (structural if required_capability else unsupported).append(classified_finding)
-    return {"eligible_gaps": eligible, "structural_gaps": structural, "unsupported_gaps": unsupported}
+    for pipeline in pipelines:
+        for finding in pipeline.get("not_translatable") or []:
+            if not isinstance(finding, dict) or finding.get("severity") != "gap":
+                continue
+            fingerprint = finding.get("fingerprint")
+            if isinstance(fingerprint, str) and fingerprint in bound_fingerprints:
+                continue
+            code = str(finding.get("code", ""))
+            required_capability = airflow_finding_required_capability({code})
+            classified_finding = {
+                "gap_id": fingerprint,
+                "pipeline_name": str(pipeline.get("name", "")),
+                "code": code,
+                "message": str(finding.get("message", "")),
+                "source_span": {key: finding.get(key, 0) for key in ("line", "column", "end_line", "end_column")},
+                "details": finding.get("details") or {},
+                "resolution_support": "unsupported_by_leaf_contract",
+                "required_capability": required_capability or "source_semantics",
+            }
+            (structural if required_capability else unsupported).append(classified_finding)
+    state = {"eligible_gaps": eligible, "structural_gaps": structural, "unsupported_gaps": unsupported}
+    if prepare_unavailable:
+        state["potential_leaf_gaps"] = potential
+    return state
 
 
 def _operator_requires_graph_patch(operator: str) -> bool:
-    normalized_operator = operator.casefold().replace("_", "")
-    return any(marker in normalized_operator for marker in _STRUCTURAL_OPERATOR_MARKERS)
+    return operator in _STRUCTURAL_OPERATORS
 
 
 _FLOWX_OWNED_ARGUMENTS = {
@@ -380,14 +426,10 @@ def prepare_airflow_resolutions(
         raise AgenticContractError(f"Deterministic report contains invalid JSON: {error}") from error
     _require_airflow_baseline(baseline)
 
-    references = None
-    try:
-        source_files, omitted_source_files = _source_snapshot(source_path, excluded_roots=(output_dir,))
-    except _SourceSnapshotLimit:
-        references = _snapshot_references(baseline, requested_source_path)
-        source_files, omitted_source_files = _source_snapshot(
-            source_path, excluded_roots=(output_dir,), references=references
-        )
+    references = _snapshot_selection(baseline, requested_source_path)
+    source_files, omitted_source_files = _source_snapshot(
+        source_path, excluded_roots=(output_dir,), references=references
+    )
     if not source_files:
         raise AgenticContractError(f"No Airflow DAG files found under {source_path}")
     source_entry_path = source_path.name if source_path.is_file() else None
@@ -460,7 +502,7 @@ def prepare_airflow_resolutions(
                 {"path": relative, "sha256": source_hashes[relative]} for relative in sorted(source_hashes)
             ],
             "omitted_source_files": omitted_source_files,
-            "referenced_snapshot": references is not None,
+            "referenced_snapshot": True,
             "dbt_mode": dbt_mode,
             "baseline_report_sha256": baseline_hash,
             "gaps_sha256": _sha256_bytes(gaps_bytes),
@@ -580,14 +622,15 @@ def apply_airflow_resolutions(
     prepared_source = Path(manifest["source_path"])
     if source_path is None and not prepared_source.exists():
         raise AgenticContractError(
-            "Airflow source input is missing because the prepared source path no longer exists; "
-            "provide --source-path with the same source used for prepare"
+            "Airflow source input is missing because the prepared source path no longer exists; provide the same "
+            "source used for prepare (--source-path on the CLI, or airflow_source_path, airflow_volume_path, "
+            "airflow_workspace_path, or airflow_definitions through MCP)"
         )
     live_source = (source_path or prepared_source).resolve()
     if not live_source.exists():
         raise AgenticContractError(f"Airflow source path does not exist: {live_source}")
     manifest_source_hashes = _manifest_source_hashes(manifest)
-    references = _snapshot_references(baseline, prepared_source) if manifest.get("referenced_snapshot") else None
+    references = _snapshot_selection(baseline, live_source) if manifest.get("referenced_snapshot") else None
     current_source_files, current_omitted_source_files = _source_snapshot(
         live_source,
         excluded_roots=(output_dir,),
@@ -674,13 +717,11 @@ def apply_airflow_resolutions(
         review_manifest_bytes=review_manifest_bytes,
     )
     _write_json_atomic(report_path, applied)
-    total_gaps = airflow_agentic_gap_total(baseline, minimum=len(gaps))
     return {
         "status": "review_complete" if review_complete else "applied",
         "accepted_gap_ids": selected_ids,
         "declined_gap_ids": [decision["gap_id"] for decision in decisions if decision["decision"] == "declined"],
-        "reviewed_count": len(reviewed_ids),
-        "unreviewed_count": total_gaps - len(reviewed_ids),
+        **_review_counts(baseline, gaps, reviewed_count=len(reviewed_ids), accepted_count=len(selected_ids)),
         "report_path": str(report_path),
     }
 
@@ -732,8 +773,7 @@ def _reset_airflow_resolutions(output_dir: Path) -> dict[str, Any]:
         "status": "reset",
         "accepted_gap_ids": [],
         "declined_gap_ids": [],
-        "reviewed_count": 0,
-        "unreviewed_count": airflow_agentic_gap_total(baseline, minimum=len(gaps)),
+        **_review_counts(baseline, gaps, reviewed_count=0, accepted_count=0),
         "report_path": str(report_path),
     }
 
@@ -835,11 +875,28 @@ def validated_airflow_review_counts(report: dict[str, Any], *, evidence_dir: Pat
         raise AgenticContractError(
             "agentic report does not match replay from its immutable baseline and accepted resolutions"
         )
-    total_gaps = airflow_agentic_gap_total(evidence.baseline, minimum=len(evidence.gaps))
+    return _review_counts(
+        evidence.baseline,
+        evidence.gaps,
+        reviewed_count=len(evidence.decisions),
+        accepted_count=len(evidence.resolutions),
+    )
+
+
+def _review_counts(
+    baseline: dict[str, Any], gaps: list[dict[str, Any]], *, reviewed_count: int, accepted_count: int
+) -> dict[str, int]:
+    """Returns review progress over the prepared leaf gaps, and the placeholders review cannot reach.
+
+    ``unreviewed_count`` is the leaf gaps not yet accepted or declined, so it reaches zero once review is done.
+    ``unreviewable_count`` is the other placeholders, such as structural or source-level gaps, which stay
+    placeholders whatever the review decides.
+    """
     return {
-        "accepted_count": len(evidence.resolutions),
-        "reviewed_count": len(evidence.decisions),
-        "unreviewed_count": total_gaps - len(evidence.decisions),
+        "accepted_count": accepted_count,
+        "reviewed_count": reviewed_count,
+        "unreviewed_count": len(gaps) - reviewed_count,
+        "unreviewable_count": airflow_agentic_gap_total(baseline, minimum=len(gaps)) - len(gaps),
     }
 
 
@@ -1762,6 +1819,22 @@ def _snapshot_references(baseline: dict[str, Any], source_path: Path) -> set[Pat
     return references
 
 
+def _snapshot_selection(baseline: dict[str, Any], source_path: Path) -> set[Path]:
+    """Returns what a prepare snapshot copies: the DAG files, the paths translation recorded, and their packages.
+
+    The loader reads only these files to rebuild the report, so the snapshot never holds unrelated files, such as
+    a ``.env`` file or keys next to a single DAG file, and stays small for a hosted server. A package's
+    ``__init__.py`` is kept for each recorded module, since an import may resolve through a re-export there.
+    """
+    root = (source_path.parent if source_path.is_file() else source_path).resolve()
+    selected = _snapshot_references(baseline, source_path)
+    selected.update(path.resolve().relative_to(root) for path in discover_dags(source_path))
+    for path in list(selected):
+        if path.suffix == ".py":
+            selected.update(parent / "__init__.py" for parent in path.parents if parent != Path("."))
+    return selected
+
+
 def _source_snapshot(
     source_path: Path,
     *,
@@ -1777,60 +1850,70 @@ def _source_snapshot(
     excluded = {
         path.resolve() for path in excluded_roots if path.resolve() != root and path.resolve().is_relative_to(root)
     }
-    for directory, directory_names, file_names in root.walk():
-        retained_directories: list[str] = []
-        for name in sorted(directory_names):
-            candidate = directory / name
-            if name in _IGNORED_SOURCE_DIRECTORIES:
+
+    def walk(top: Path) -> Iterator[Path]:
+        for directory, directory_names, file_names in top.walk():
+            retained_directories: list[str] = []
+            for name in sorted(directory_names):
+                candidate = directory / name
+                if name in _IGNORED_SOURCE_DIRECTORIES:
+                    continue
+                if candidate.is_symlink():
+                    continue
+                if (candidate / "pyvenv.cfg").is_file() or (candidate / "conda-meta").is_dir():
+                    continue
+                if candidate.resolve() in excluded:
+                    continue
+                retained_directories.append(name)
+            directory_names[:] = retained_directories
+            yield from (directory / name for name in sorted(file_names))
+
+    def selected_files() -> Iterator[Path]:
+        for relative_path in sorted(references or ()):
+            candidate = root / relative_path
+            if candidate.is_symlink() or not candidate.resolve().is_relative_to(root):
                 continue
-            if candidate.is_symlink():
-                continue
-            if (candidate / "pyvenv.cfg").is_file() or (candidate / "conda-meta").is_dir():
-                continue
-            if candidate.resolve() in excluded:
-                continue
-            retained_directories.append(name)
-        directory_names[:] = retained_directories
-        for name in sorted(file_names):
-            candidate = directory / name
-            relative_path = candidate.relative_to(root)
-            if (
-                references is not None
-                and candidate.suffix != ".py"
-                and not (relative_path in references or any(parent in references for parent in relative_path.parents))
-            ):
-                continue
-            if candidate.is_symlink():
-                continue
-            if not candidate.is_file():
-                continue
-            size_bytes = candidate.stat().st_size
-            relative = candidate.relative_to(root).as_posix()
-            if (
-                size_bytes > _MAX_SOURCE_SNAPSHOT_FILE_BYTES
-                and candidate.resolve() != source_file
-                and candidate.suffix != ".py"
-            ):
-                omitted_files.append(
-                    {
-                        "path": relative,
-                        "size_bytes": size_bytes,
-                        "sha256": _sha256_file(candidate),
-                    }
-                )
-                continue
-            total_bytes += size_bytes
-            files.append((relative, candidate))
-            if len(files) > _MAX_SOURCE_SNAPSHOT_FILES:
-                raise _SourceSnapshotLimit(
-                    f"Airflow source snapshot exceeds {_MAX_SOURCE_SNAPSHOT_FILES} files; "
-                    "narrow the DAG folder or move unrelated Python packages outside it"
-                )
-            if total_bytes > _MAX_SOURCE_SNAPSHOT_BYTES:
-                raise _SourceSnapshotLimit(
-                    f"Airflow source snapshot exceeds {_MAX_SOURCE_SNAPSHOT_BYTES} bytes; "
-                    "narrow the DAG folder or move bulk data outside referenced projects"
-                )
+            if candidate.is_dir():
+                yield from walk(candidate)
+            elif candidate.is_file():
+                yield candidate
+
+    seen: set[Path] = set()
+    for candidate in walk(root) if references is None else selected_files():
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate.is_symlink():
+            continue
+        if not candidate.is_file():
+            continue
+        size_bytes = candidate.stat().st_size
+        relative = candidate.relative_to(root).as_posix()
+        if (
+            size_bytes > _MAX_SOURCE_SNAPSHOT_FILE_BYTES
+            and candidate.resolve() != source_file
+            and candidate.suffix != ".py"
+        ):
+            omitted_files.append(
+                {
+                    "path": relative,
+                    "size_bytes": size_bytes,
+                    "sha256": _sha256_file(candidate),
+                }
+            )
+            continue
+        total_bytes += size_bytes
+        files.append((relative, candidate))
+        if len(files) > _MAX_SOURCE_SNAPSHOT_FILES:
+            raise _SourceSnapshotLimit(
+                f"Airflow source snapshot exceeds {_MAX_SOURCE_SNAPSHOT_FILES} files; "
+                "narrow the DAG folder or move unrelated Python packages outside it"
+            )
+        if total_bytes > _MAX_SOURCE_SNAPSHOT_BYTES:
+            raise _SourceSnapshotLimit(
+                f"Airflow source snapshot exceeds {_MAX_SOURCE_SNAPSHOT_BYTES} bytes; "
+                "narrow the DAG folder or move bulk data outside referenced projects"
+            )
     return files, omitted_files
 
 

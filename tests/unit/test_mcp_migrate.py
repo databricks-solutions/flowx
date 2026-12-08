@@ -413,8 +413,9 @@ def test_airflow_migrate_only_degrades_source_reproducibility_failures(
         )
         assert "snapshot exceeds 10000 files" in result["next_action"]
         assert "source changed" not in result["next_action"]
-        assert result["eligible_gaps"][0]["prepare_unavailable"] == result["prepare_unavailable"]
-        assert "request_sha256" not in result["eligible_gaps"][0]
+        assert result["eligible_gaps"] == []
+        assert result["potential_leaf_gaps"][0]["prepare_unavailable"] == result["prepare_unavailable"]
+        assert "request_sha256" not in result["potential_leaf_gaps"][0]
         assert not result["unsupported_gaps"]
     else:
         assert result["failed_phase"] == "prepare_agentic"
@@ -781,11 +782,12 @@ def test_hosted_inline_airflow_prepare_and_apply_rematerialize_the_same_source(t
     assert apply_result["unreviewed_count"] == 1
     assert (output / ".work" / "translation_report.agentic.json").is_file()
 
-    packaged = server._cmd_migrate(
-        {"source": "airflow", "output_dir": str(output), "resume_agentic": True, "keep_intermediates": True}
-    )
+    partial = {"source": "airflow", "output_dir": str(output), "resume_agentic": True, "keep_intermediates": True}
+    refused = server._cmd_migrate(partial)
+    assert (refused["status"], refused["reviewed_count"], refused["unreviewed_count"]) == ("failed", 1, 1)
+    packaged = server._cmd_migrate({**partial, "allow_unresolved_gaps": True})
     assert (packaged["status"], packaged["reviewed_count"], packaged["unreviewed_count"]) == (
-        "completed_with_reviewed_gaps",
+        "packaged_with_unresolved_gaps",
         1,
         1,
     )
@@ -842,7 +844,7 @@ def test_hosted_airflow_apply_without_source_reports_missing_input(tmp_path: Pat
 
     assert apply["ok"] is False
     assert "source input is missing" in apply["process"]["stderr"]
-    assert "provide --source-path" in apply["process"]["stderr"]
+    assert "airflow_definitions through MCP" in apply["process"]["stderr"]
 
 
 def test_hosted_migrate_then_prepare_selected_missing_script(tmp_path: Path):
@@ -1099,36 +1101,61 @@ def test_airflow_migrate_accepting_only_ssh_gap_resumes_as_completed(tmp_path: P
     )
 
 
-def test_package_parses_airflow_review_counts_from_later_stdout_line(monkeypatch, tmp_path: Path) -> None:
+def _package_writing_counts(output: Path, counts: object, *, ok: bool = True):
+    def run(_args):
+        path = output / "metadata" / "agentic" / "review_counts.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(counts if isinstance(counts, str) else json.dumps(counts), encoding="utf-8")
+        return _FakeResult(ok=ok)
+
+    return run
+
+
+def test_package_status_follows_unreviewed_count_from_the_counts_file(monkeypatch, tmp_path: Path) -> None:
     output = tmp_path / "out"
     report = output / ".work" / "translation_report.agentic.json"
     report.parent.mkdir(parents=True)
     report.write_text(json.dumps(_airflow_report(operator="KubernetesPodOperator")), encoding="utf-8")
-
-    monkeypatch.setattr(
-        runner,
-        "run_adapter",
-        lambda _args: _FakeResult(
-            stdout=(
-                "Diagnostic: preparing preflight\n"
-                'Airflow gap review: {"accepted_count": 1, "reviewed_count": 1, "unreviewed_count": 2}\n'
-                "Loading translation report\n"
-            )
-        ),
-    )
     monkeypatch.setattr(runner, "list_tree", lambda _out: ["databricks.yml"])
     monkeypatch.setattr(runner, "read_tree", lambda _out: {"files": {}})
 
-    result = server._cmd_package({"output_dir": str(output), "report_path": str(report)})
-    assert (result["status"], result["accepted_count"], result["reviewed_count"], result["unreviewed_count"]) == (
-        "completed_with_reviewed_gaps",
-        1,
-        1,
-        2,
-    )
+    for counts, allow, status in (
+        (
+            {"accepted_count": 0, "reviewed_count": 1, "unreviewed_count": 0, "unreviewable_count": 0},
+            False,
+            "completed_with_reviewed_gaps",
+        ),
+        (
+            {"accepted_count": 1, "reviewed_count": 1, "unreviewed_count": 1, "unreviewable_count": 0},
+            True,
+            "packaged_with_unresolved_gaps",
+        ),
+    ):
+        report.write_text(json.dumps(_airflow_report(operator="KubernetesPodOperator")), encoding="utf-8")
+        monkeypatch.setattr(runner, "run_adapter", _package_writing_counts(output, counts))
+        result = server._cmd_package(
+            {"output_dir": str(output), "report_path": str(report), "allow_unresolved_gaps": allow}
+        )
+        assert result["status"] == status
+        assert result["unreviewed_count"] == counts["unreviewed_count"]
 
 
-def test_airflow_unreviewed_count_matches_before_review_after_reset_and_after_partial_accept(tmp_path: Path) -> None:
+def test_package_ignores_a_malformed_counts_file(monkeypatch, tmp_path: Path) -> None:
+    output = tmp_path / "out"
+    report = output / ".work" / "translation_report.json"
+    report.parent.mkdir(parents=True)
+    report.write_text(json.dumps(_airflow_report(operator="KubernetesPodOperator")), encoding="utf-8")
+    monkeypatch.setattr(runner, "run_adapter", _package_writing_counts(output, "{not json"))
+    monkeypatch.setattr(runner, "list_tree", lambda _out: ["databricks.yml"])
+    monkeypatch.setattr(runner, "read_tree", lambda _out: {"files": {}})
+
+    result = server._cmd_package({"output_dir": str(output), "report_path": str(report), "allow_unresolved_gaps": True})
+
+    assert result["status"] == "packaged_with_unresolved_gaps"
+    assert "unreviewed_count" not in result
+
+
+def test_airflow_review_counts_separate_reviewable_and_unreviewable_gaps(tmp_path: Path) -> None:
     source = tmp_path / "dags"
     source.mkdir()
     (source / "parent.py").write_text(
@@ -1178,7 +1205,12 @@ def test_airflow_unreviewed_count_matches_before_review_after_reset_and_after_pa
     reset = server._cmd_resolve_agentic(
         {"source": "airflow", "action": "apply", "reset": True, "output_dir": str(output)}
     )
-    assert (reset["ok"], reset["reviewed_count"], reset["unreviewed_count"]) == (True, 0, 2)
+    assert (reset["ok"], reset["reviewed_count"], reset["unreviewed_count"], reset["unreviewable_count"]) == (
+        True,
+        0,
+        1,
+        1,
+    )
     reset_packaged = server._cmd_migrate(
         {
             "source": "airflow",
@@ -1191,7 +1223,7 @@ def test_airflow_unreviewed_count_matches_before_review_after_reset_and_after_pa
     assert (reset_packaged["status"], reset_packaged["reviewed_count"], reset_packaged["unreviewed_count"]) == (
         "packaged_with_unresolved_gaps",
         0,
-        2,
+        1,
     )
 
     assert server._cmd_resolve_agentic(
@@ -1210,11 +1242,60 @@ def test_airflow_unreviewed_count_matches_before_review_after_reset_and_after_pa
             "output_dir": str(output),
         }
     )
-    assert (applied["ok"], applied["reviewed_count"], applied["unreviewed_count"]) == (True, 1, 1)
+    assert (applied["ok"], applied["reviewed_count"], applied["unreviewed_count"]) == (True, 1, 0)
 
     resumed = server._cmd_migrate({"source": "airflow", "output_dir": str(output), "resume_agentic": True})
-    assert (resumed["status"], resumed["reviewed_count"], resumed["unreviewed_count"]) == (
-        "completed_with_reviewed_gaps",
-        1,
-        1,
+    assert (
+        resumed["status"],
+        resumed["reviewed_count"],
+        resumed["unreviewed_count"],
+        resumed["unreviewable_count"],
+    ) == ("completed_with_reviewed_gaps", 1, 0, 1)
+
+
+def test_fresh_airflow_migrate_honors_allow_unresolved_gaps_through_package(tmp_path: Path) -> None:
+    source = tmp_path / "dags"
+    source.mkdir()
+    (source / "dag.py").write_text(
+        "from airflow import DAG\n"
+        "from airflow.operators.python import BranchPythonOperator\n"
+        "def choose():\n"
+        "    return 'next'\n"
+        "with DAG(dag_id='structural') as dag:\n"
+        "    choose_path = BranchPythonOperator(task_id='choose_path', python_callable=choose)\n",
+        encoding="utf-8",
     )
+    output = tmp_path / "out"
+    arguments = {"source": "airflow", "airflow_source_path": str(source), "output_dir": str(output)}
+
+    paused = server._cmd_migrate(arguments)
+    assert paused["status"] == "needs_agentic_resolution"
+    assert paused["eligible_gaps"] == []
+
+    packaged = server._cmd_package(
+        {"output_dir": str(output), "report_path": paused["report_path"], "allow_unresolved_gaps": True}
+    )
+
+    assert packaged["status"] == "packaged_with_unresolved_gaps"
+    assert packaged["unreviewed_count"] == 1
+    assert packaged.get("setup_md")
+
+
+def test_fresh_airflow_migrate_packages_through_the_package_command(tmp_path: Path) -> None:
+    source = tmp_path / "dags"
+    source.mkdir()
+    (source / "dag.py").write_text(
+        "from airflow import DAG\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "with DAG(dag_id='clean') as dag:\n"
+        "    run = BashOperator(task_id='run', bash_command='echo hi')\n",
+        encoding="utf-8",
+    )
+
+    result = server._cmd_migrate(
+        {"source": "airflow", "airflow_source_path": str(source), "output_dir": str(tmp_path / "out")}
+    )
+
+    assert result["status"] == "completed"
+    assert result["unreviewed_count"] == 0
+    assert result["steps"]["package"]["setup_md"]

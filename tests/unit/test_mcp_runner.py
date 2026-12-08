@@ -31,7 +31,10 @@ def test_materialize_airflow_definitions_writes_nested_python_files() -> None:
         ({"../escape.py": "pass\n"}, "unsafe path"),
         ({"README.md": "not a DAG"}, "must end in .py"),
         ({"dag.py": {"not": "source"}}, "must be a string"),
-        ({"team/./dag.py": "pass\n", "team/dag.py": "print('duplicate')\n"}, "duplicate path"),
+        ({"team/./dag.py": "pass\n"}, "must be normalized"),
+        ({"./team//dag.py": "pass\n"}, "must be normalized"),
+        ({"a\\b.py": "pass\n"}, "unsafe path"),
+        ({"/etc/x.py": "pass\n"}, "unsafe path"),
         ({"a.py": "pass\n", "a.py/b.py": "pass\n"}, "parent/child path conflict"),
         ({"a.py/b.py": "pass\n", "a.py": "pass\n"}, "parent/child path conflict"),
     ],
@@ -60,3 +63,30 @@ def test_materialize_airflow_definitions_enforces_utf8_path_limit(monkeypatch) -
 
     with pytest.raises(ValueError, match="7 bytes.*limit 6"):
         runner.materialize_airflow_definitions({"éé.py": "pass\n"})
+
+
+class _FailingListing:
+    def list_directory_contents(self, _directory):
+        raise RuntimeError("listing failed")
+
+    def list(self, _directory):
+        raise RuntimeError("listing failed")
+
+
+@pytest.mark.parametrize("download", ["download_volume_dir", "download_workspace_dir"])
+def test_failed_download_removes_its_temporary_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, download: str
+) -> None:
+    databricks_sdk = pytest.importorskip("databricks.sdk")
+
+    class _Client:
+        files = _FailingListing()
+        workspace = _FailingListing()
+
+    monkeypatch.setattr(databricks_sdk, "WorkspaceClient", _Client)
+    monkeypatch.setattr(runner.tempfile, "tempdir", str(tmp_path))
+
+    with pytest.raises(RuntimeError, match="listing failed"):
+        getattr(runner, download)("/Volumes/main/default/dags")
+
+    assert list(tmp_path.iterdir()) == []

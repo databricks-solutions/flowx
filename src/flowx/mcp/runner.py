@@ -257,6 +257,8 @@ def materialize_airflow_definitions(definitions: dict[str, str]) -> str:
         validated_path = PurePosixPath(relative_path)
         if validated_path.is_absolute() or ".." in validated_path.parts or validated_path.name in {"", "."}:
             raise ValueError(f"unsafe path in airflow_definitions: {relative_path!r}")
+        if validated_path.as_posix() != relative_path:
+            raise ValueError(f"airflow_definitions path must be normalized: {relative_path!r}")
         if validated_path.suffix != ".py":
             raise ValueError(f"airflow_definitions path must end in .py: {relative_path!r}")
         if validated_path in validated_paths:
@@ -374,7 +376,11 @@ def download_volume_dir(volume_path: str) -> str:
             contents = client.files.download(entry_path).contents
             dest.write_bytes(contents.read() if contents is not None else b"")
 
-    _recurse(root)
+    try:
+        _recurse(root)
+    except BaseException:
+        shutil.rmtree(base, ignore_errors=True)
+        raise
     return str(base)
 
 
@@ -404,7 +410,11 @@ def download_workspace_dir(workspace_path: str) -> str:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(client.workspace.download(entry_path).read())
 
-    _recurse(root)
+    try:
+        _recurse(root)
+    except BaseException:
+        shutil.rmtree(base, ignore_errors=True)
+        raise
     return str(base)
 
 

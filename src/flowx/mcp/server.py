@@ -20,6 +20,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from flowx.agentic import (
     AGENTIC_SOURCE_REPRODUCIBILITY_EXIT_CODE,
+    REVIEW_COUNTS_FILE,
     airflow_gap_findings,
     classify_airflow_gaps,
 )
@@ -298,7 +299,7 @@ def _cmd_resolve_agentic(p: dict[str, Any]) -> dict[str, Any]:
     args: list[Any] = ["resolve-agentic", action, "--source", "airflow", "--output-dir", output_dir]
     cleanup = _noop
     try:
-        if action == "prepare" or _has_source_reference(p, "airflow"):
+        if action == "prepare" or (action == "apply" and _has_source_reference(p, "airflow")):
             source_path, cleanup = _resolve_source(p, path_key="source_dir")
             if action == "prepare" and not source_path:
                 return {
@@ -345,8 +346,7 @@ def _cmd_resolve_agentic(p: dict[str, Any]) -> dict[str, Any]:
         payload = runner.parse_stdout_json(result)
         extra: dict[str, Any] = {"result": payload}
         if action == "apply" and result.ok and isinstance(payload, dict):
-            extra["reviewed_count"] = int(payload.get("reviewed_count", 0))
-            extra["unreviewed_count"] = int(payload.get("unreviewed_count", 0))
+            extra.update({key: int(payload[key]) for key in _REVIEW_COUNT_KEYS if isinstance(payload.get(key), int)})
         if action == "prepare" and result.ok:
             prepared_gaps = runner.read_json(output_dir / ".work" / "agentic" / "gaps.json")
             gaps = prepared_gaps
@@ -483,14 +483,36 @@ def _cmd_workspace_paths(p: dict[str, Any]) -> dict[str, Any]:
         cleanup()
 
 
-def _parse_airflow_review_counts(stdout: str) -> dict[str, int]:
-    """Extracts the structured Airflow gap review counts emitted by package."""
-    for line in stdout.splitlines():
-        if line.startswith("Airflow gap review: "):
-            payload = json.loads(line.removeprefix("Airflow gap review: "))
-            if isinstance(payload, dict):
-                return payload
-    return {}
+# The review counts a package result carries up to migrate.
+_REVIEW_COUNT_KEYS = ("accepted_count", "reviewed_count", "unreviewed_count", "unreviewable_count")
+
+
+def _review_counts_path(out: Path) -> Path:
+    return out / "metadata" / "agentic" / REVIEW_COUNTS_FILE
+
+
+def _read_review_counts(out: Path) -> dict[str, int]:
+    """Returns the Airflow gap review counts package wrote for the report it packaged, or none."""
+    counts = runner.read_json(_review_counts_path(out))
+    if not isinstance(counts, dict):
+        return {}
+    return {key: value for key, value in counts.items() if isinstance(key, str) and isinstance(value, int)}
+
+
+def _package_status(result: runner.AdapterResult, report: Any, counts: dict[str, int], *, reviewed: bool) -> str:
+    """Returns what a package run produced, from the gaps left in *report* and its review *counts*.
+
+    ``completed`` has no gap left. ``completed_with_reviewed_gaps`` is a reviewed report whose every reviewable
+    gap was accepted or declined, with placeholders left. ``packaged_with_unresolved_gaps`` kept unreviewed gaps
+    with ``allow_unresolved_gaps``.
+    """
+    if not result.ok:
+        return "failed"
+    if not airflow_gap_findings(report):
+        return "completed"
+    if reviewed and not counts.get("unreviewed_count"):
+        return "completed_with_reviewed_gaps"
+    return "packaged_with_unresolved_gaps"
 
 
 def _cmd_package(p: dict[str, Any]) -> dict[str, Any]:
@@ -522,18 +544,10 @@ def _cmd_package(p: dict[str, Any]) -> dict[str, Any]:
         default_report = out / ".work" / "translation_report.json"
     report_path = Path(p["report_path"]) if p.get("report_path") else default_report
     report = runner.read_json(report_path)
+    _review_counts_path(out).unlink(missing_ok=True)
     result = runner.run_adapter(args)
-    unresolved_gaps = airflow_gap_findings(report) if result.ok else []
-    counts = _parse_airflow_review_counts(result.stdout)
-    status = (
-        "failed"
-        if not result.ok
-        else "completed_with_reviewed_gaps"
-        if counts.get("accepted_count") and unresolved_gaps
-        else "packaged_with_unresolved_gaps"
-        if p.get("allow_unresolved_gaps") and unresolved_gaps
-        else "completed"
-    )
+    counts = _read_review_counts(out)
+    status = _package_status(result, report, counts, reviewed=report_path.name == "translation_report.agentic.json")
     setup_md = runner.read_text(out / "SETUP.md") or runner.read_text(out / "setup" / "SETUP.md")
     extra = _bundle_output(p, out) if result.ok else {}
     return _phase_result(
@@ -606,7 +620,7 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
         return {
             "ok": package["ok"],
             "status": package["status"],
-            **{key: package[key] for key in ("reviewed_count", "unreviewed_count") if key in package},
+            **{key: package[key] for key in _REVIEW_COUNT_KEYS if key in package},
             "failed_phase": None if package["ok"] else "package",
             "report_path": str(reviewed_report),
             "steps": steps,
@@ -763,15 +777,14 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
                     **({"prepare_unavailable": prepare_unavailable} if prepare_unavailable else {}),
                 }
 
-        package_res = runner.run_adapter(
-            ["package", "--output-dir", output_dir, "--catalog", catalog, "--schema", schema]
-        )
-        extra = _bundle_output(p, out) if package_res.ok else {}
-        steps["package"] = _phase_result(package_res, out, bundle_files=runner.list_tree(out), **extra)
+        package_parameters = {key: value for key, value in p.items() if key != "report_path"}
+        package = _cmd_package({**package_parameters, "output_dir": output_dir, "catalog": catalog, "schema": schema})
+        steps["package"] = package
         return {
-            "ok": package_res.ok,
-            "status": "completed" if package_res.ok else "failed",
-            "failed_phase": None if package_res.ok else "package",
+            "ok": package["ok"],
+            "status": package["status"],
+            **{key: package[key] for key in _REVIEW_COUNT_KEYS if key in package},
+            "failed_phase": None if package["ok"] else "package",
             "steps": steps,
         }
     finally:
@@ -968,16 +981,18 @@ def build_server() -> FastMCP:
           ``status="needs_agentic_resolution"`` with ``eligible_gaps`` (v1 leaf envelopes),
           ``structural_gaps`` (future GraphPatch or task-policy work), and ``unsupported_gaps``
           (source-level semantics outside leaf replacement).
-          If prepare is unavailable, eligible entries describe potential leaf gaps, not stageable envelopes.
-          Correct the reported snapshot problem and run prepare before staging candidates.
+          If prepare is unavailable, gaps that look leaf-resolvable are returned as ``potential_leaf_gaps``
+          rather than ``eligible_gaps``; nothing can be staged against them until prepare runs.
         - Run ``resolve_agentic`` stage/apply with reviewed candidates. A hosted apply must resupply
           the same Airflow source input used for prepare. Then call ``migrate`` with ``source="airflow"``,
           the same ``output_dir``, and ``resume_agentic=true``. The reviewed report is passed explicitly
           to package, where persisted evidence and reconciliation are validated before bundle files are
           written. A successful package that retains reviewed placeholders returns
           ``status="completed_with_reviewed_gaps"`` rather than claiming the migration is semantically complete.
-          Apply, resume and package report review counts. With zero accepted candidates and unresolved
-          gaps, resume or package requires ``allow_unresolved_gaps=true``, even after reset or decline-all.
+          Apply, resume and package report ``accepted_count``, ``reviewed_count``, ``unreviewed_count``
+          (reviewable gaps not yet accepted or declined) and ``unreviewable_count`` (structural or
+          source-level placeholders). Resume or package needs ``allow_unresolved_gaps=true`` while
+          ``unreviewed_count`` is above zero, including after a reset.
         - When no gap is eligible for leaf resolution, no agentic report exists to resume. To retain
           those linked failing placeholders intentionally, call ``package`` separately with the
           deterministic ``report_path`` returned by ``migrate`` and ``allow_unresolved_gaps=true``.

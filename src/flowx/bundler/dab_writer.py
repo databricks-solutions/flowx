@@ -1177,8 +1177,15 @@ def main(argv: list[str] | None = None) -> int:
         allow_unresolved_gaps=args.allow_unresolved_gaps,
         review_counts=review_counts,
     )
+    from flowx.agentic import REVIEW_COUNTS_FILE
+
+    counts_path = args.output_dir / "metadata" / "agentic" / REVIEW_COUNTS_FILE
     if review_counts:
         print("Airflow gap review: " + json.dumps(review_counts))
+        counts_path.parent.mkdir(parents=True, exist_ok=True)
+        counts_path.write_text(json.dumps(review_counts, indent=2), encoding="utf-8")
+    else:
+        counts_path.unlink(missing_ok=True)
     if report_failures:
         print("Error: translation report preflight failed; no bundle files were written.", file=sys.stderr)
         for failure in report_failures:
@@ -3155,11 +3162,14 @@ def _report_reconciliation_failures(
         if not reviewed_airflow_report:
             from flowx.agentic import airflow_pipeline_gap_count
 
-            counts.update(accepted_count=0, reviewed_count=0)
+            counts.update(accepted_count=0, reviewed_count=0, unreviewable_count=0)
             counts["unreviewed_count"] = counts.get("unreviewed_count", 0) + airflow_pipeline_gap_count(pipeline)
-        if gap_findings and not counts["accepted_count"] and not allow_unresolved_gaps:
+        # A reviewed report packages once every reviewable gap is accepted or declined; the gaps review cannot
+        # reach stay placeholders, as reported in unreviewable_count.
+        if gap_findings and not allow_unresolved_gaps and (not reviewed_airflow_report or counts["unreviewed_count"]):
             failures.append(
-                f"{label}: unresolved Airflow gaps require an accepted agentic candidate or --allow-unresolved-gaps"
+                f"{label}: unresolved Airflow gaps need every reviewable gap accepted or declined, or "
+                "--allow-unresolved-gaps (allow_unresolved_gaps=true through MCP)"
             )
         if status != "failed":
             continue

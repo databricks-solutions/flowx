@@ -355,28 +355,57 @@ def test_large_tree_prepares_referenced_snapshot_and_rechecks_missing_scripts(tm
         agentic_contract.apply_airflow_resolutions(output_dir=out, accepted_gap_ids=[gaps[0]["gap_id"]])
 
 
-def test_prepare_hashes_oversized_sibling_data_without_copying_it(
+def test_prepare_snapshots_only_the_dag_and_what_translation_recorded(tmp_path: Path) -> None:
+    source = _write_source(tmp_path)
+    (tmp_path / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
+    (tmp_path / "deploy_key.pem").write_text("-----BEGIN KEY-----\n", encoding="utf-8")
+    (tmp_path / "warehouse.dump").write_bytes(b"x" * 32)
+    output = tmp_path / "output"
+
+    _prepare_source(source, output)
+
+    manifest = json.loads((output / ".work" / "agentic" / "manifest.json").read_text(encoding="utf-8"))
+    assert [item["path"] for item in manifest["source_files"]] == ["dag.py"]
+    assert manifest["omitted_source_files"] == []
+    snapshot = output / ".work" / "agentic" / "source"
+    assert sorted(path.name for path in snapshot.rglob("*") if path.is_file()) == ["dag.py"]
+
+
+def test_prepare_hashes_oversized_files_in_a_referenced_project_without_copying_them(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    source = _write_source(tmp_path)
-    data_file = tmp_path / "warehouse.dump"
+    source = tmp_path / "dags"
+    project = source / "analytics"
+    _write_files(
+        source,
+        {
+            "dag.py": (
+                "from airflow import DAG\n"
+                "from airflow.operators.bash import BashOperator\n"
+                "from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator\n"
+                "with DAG(dag_id='referenced') as dag:\n"
+                "    dbt = BashOperator(task_id='dbt', bash_command='dbt run', cwd='/opt/airflow/dags/analytics')\n"
+                "    pod = KubernetesPodOperator(task_id='pod', image='python:3.12')\n"
+            ),
+            "analytics/dbt_project.yml": "name: analytics\n",
+            "analytics/models/m.sql": "select 1\n",
+        },
+    )
+    data_file = project / "seeds" / "warehouse.csv"
+    data_file.parent.mkdir()
     data_file.write_bytes(b"x" * 32)
-    monkeypatch.setattr(agentic_contract, "_MAX_SOURCE_SNAPSHOT_FILE_BYTES", 8)
+    monkeypatch.setattr(agentic_contract, "_MAX_SOURCE_SNAPSHOT_FILE_BYTES", 20)
     output = tmp_path / "output"
 
     gaps = _prepare_source(source, output)
 
     manifest = json.loads((output / ".work" / "agentic" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["omitted_source_files"] == [
-        {
-            "path": "warehouse.dump",
-            "size_bytes": 32,
-            "sha256": hashlib.sha256(b"x" * 32).hexdigest(),
-        }
+        {"path": "analytics/seeds/warehouse.csv", "size_bytes": 32, "sha256": hashlib.sha256(b"x" * 32).hexdigest()}
     ]
-    assert not (output / ".work" / "agentic" / "source" / "warehouse.dump").exists()
+    assert not (output / ".work" / "agentic" / "source" / "analytics" / "seeds" / "warehouse.csv").exists()
 
     assert _stage(output, _candidate(gaps[0])) == 0
     data_file.write_bytes(b"y" * 32)
@@ -804,8 +833,38 @@ def test_taskflow_gap_arguments_come_from_invocation_not_callable_body(tmp_path:
             "    grouped()\n"
             "workflow()\n"
         ),
+        (
+            "from airflow import DAG\n"
+            "from airflow.operators.python import ShortCircuitOperator\n"
+            "def proceed():\n"
+            "    return True\n"
+            "with DAG(dag_id='short_circuit') as dag:\n"
+            "    gate = ShortCircuitOperator(task_id='gate', python_callable=proceed)\n"
+        ),
+        (
+            "from airflow.decorators import dag, task\n"
+            "@dag(dag_id='short_circuit_task')\n"
+            "def workflow():\n"
+            "    @task.short_circuit\n"
+            "    def gate():\n"
+            "        return True\n"
+            "    gate()\n"
+            "workflow()\n"
+        ),
+        (
+            "from airflow import DAG\n"
+            "from airflow.operators.subdag import SubDagOperator\n"
+            "with DAG(dag_id='subdag') as dag:\n"
+            "    nested = SubDagOperator(task_id='nested', subdag=None)\n"
+        ),
+        (
+            "from airflow import DAG\n"
+            "from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator\n"
+            "with DAG(dag_id='trigger_rule') as dag:\n"
+            "    pod = KubernetesPodOperator(task_id='pod', image='python:3.12', trigger_rule='none_skipped')\n"
+        ),
     ],
-    ids=("branch", "task-group"),
+    ids=("branch", "task-group", "short-circuit", "short-circuit-task", "subdag", "trigger-rule"),
 )
 def test_structural_gap_rejects_leaf_replacement_but_accepts_deferred_candidate(
     tmp_path: Path, capsys, operator_source: str
@@ -1490,13 +1549,25 @@ def test_apply_rejects_live_source_changes(tmp_path: Path, capsys):
     assert "source changed since prepare; re-run prepare" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("relative_path", ["helper.py", "new_dag.py"])
-def test_apply_rejects_source_files_added_after_prepare(tmp_path: Path, capsys, relative_path: str) -> None:
-    source, output, gaps = _prepare(tmp_path)
-    assert _stage(output, _candidate(gaps[0])) == 0
-    (source.parent / relative_path).write_text("# added after prepare\n", encoding="utf-8")
+def _prepare_dag_folder(tmp_path: Path) -> tuple[Path, Path, list[dict]]:
+    source = tmp_path / "dags"
+    _write_files(
+        source,
+        {
+            "dag.py": (
+                "from airflow import DAG\n"
+                "from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator\n"
+                "with DAG(dag_id='folder') as dag:\n"
+                "    pod = KubernetesPodOperator(task_id='pod', image='python:3.12')\n"
+            )
+        },
+    )
+    output = tmp_path / "output"
+    return source, output, _prepare_source(source, output)
 
-    exit_code = adapter_main(
+
+def _apply_first(output: Path, gaps: list[dict]) -> int:
+    return adapter_main(
         [
             "resolve-agentic",
             "apply",
@@ -1509,8 +1580,24 @@ def test_apply_rejects_source_files_added_after_prepare(tmp_path: Path, capsys, 
         ]
     )
 
-    assert exit_code == 1
+
+def test_apply_rejects_a_dag_file_added_after_prepare(tmp_path: Path, capsys) -> None:
+    source, output, gaps = _prepare_dag_folder(tmp_path)
+    assert _stage(output, _candidate(gaps[0])) == 0
+    (source / "new_dag.py").write_text(
+        "from airflow import DAG\nwith DAG(dag_id='late') as dag:\n    pass\n", encoding="utf-8"
+    )
+
+    assert _apply_first(output, gaps) == 1
     assert "source changed since prepare; re-run prepare" in capsys.readouterr().err
+
+
+def test_apply_ignores_an_unrelated_file_added_after_prepare(tmp_path: Path) -> None:
+    source, output, gaps = _prepare_dag_folder(tmp_path)
+    assert _stage(output, _candidate(gaps[0])) == 0
+    (source / "notes.md").write_text("added after prepare\n", encoding="utf-8")
+
+    assert _apply_first(output, gaps) == 0
 
 
 def test_apply_reports_missing_source_input_when_prepared_path_was_removed(tmp_path: Path, capsys) -> None:
@@ -1534,7 +1621,7 @@ def test_apply_reports_missing_source_input_when_prepared_path_was_removed(tmp_p
     assert exit_code == 1
     message = capsys.readouterr().err
     assert "source input is missing" in message
-    assert "provide --source-path" in message
+    assert "--source-path on the CLI" in message
 
 
 def test_reduced_allowlist_restores_unaccepted_placeholder_and_reset_restores_all(tmp_path: Path):
@@ -1686,6 +1773,42 @@ def test_review_complete_declines_exact_staged_set_and_leaves_unstaged_gaps_unre
     assert package_main(["--report", str(report), "--output-dir", str(output)]) == 1
     assert not (output / "databricks.yml").exists()
     assert package_main(["--report", str(report), "--output-dir", str(output), "--allow-unresolved-gaps"]) == 0
+
+
+def test_package_accepts_a_review_that_declined_every_gap(tmp_path: Path) -> None:
+    _, output, gaps = _prepare(tmp_path, two_tasks=True)
+    for index, gap in enumerate(gaps):
+        assert _stage(output, _candidate(gap), name=f"candidate_{index}.json") == 0
+    review = [
+        "resolve-agentic",
+        "apply",
+        "--source",
+        "airflow",
+        "--output-dir",
+        str(output),
+        "--review-complete",
+        "--review-manifest",
+        str(_review_manifest(output)),
+    ]
+    assert adapter_main(review) == 0
+
+    report = output / ".work" / "translation_report.agentic.json"
+    assert package_main(["--report", str(report), "--output-dir", str(output), "--keep-intermediates"]) == 0
+    counts = json.loads((output / "metadata" / "agentic" / "review_counts.json").read_text(encoding="utf-8"))
+    assert (counts["accepted_count"], counts["reviewed_count"], counts["unreviewed_count"]) == (0, 2, 0)
+
+
+def test_package_refuses_a_review_that_left_a_gap_unreviewed(tmp_path: Path, capsys) -> None:
+    _, output, gaps = _prepare(tmp_path, two_tasks=True)
+    assert _stage(output, _candidate(gaps[0])) == 0
+    accept = ["resolve-agentic", "apply", "--source", "airflow", "--output-dir", str(output)]
+    assert adapter_main([*accept, "--accept-gap", gaps[0]["gap_id"]]) == 0
+
+    report = output / ".work" / "translation_report.agentic.json"
+    assert package_main(["--report", str(report), "--output-dir", str(output), "--keep-intermediates"]) == 1
+    assert "allow_unresolved_gaps=true through MCP" in capsys.readouterr().err
+    counts = json.loads((output / "metadata" / "agentic" / "review_counts.json").read_text(encoding="utf-8"))
+    assert (counts["accepted_count"], counts["reviewed_count"], counts["unreviewed_count"]) == (1, 1, 1)
 
 
 def test_package_replays_review_complete_evidence_before_bundle_writes(tmp_path: Path, capsys) -> None:
@@ -2026,3 +2149,45 @@ def test_reporting_rejects_duplicate_hash_valid_agentic_evidence(tmp_path: Path)
 
     with pytest.raises(AgenticContractError, match="duplicate persisted gap_id"):
         summarize_persisted_agentic_resolutions(evidence)
+
+
+@pytest.mark.parametrize("dag_ids", [("solo",), ("first", "second")], ids=("single-dag", "multi-dag"))
+def test_report_records_its_source_root_and_reproduces_from_a_moved_copy(tmp_path: Path, dag_ids: tuple[str, ...]):
+    source = tmp_path / "dags"
+    for dag_id in dag_ids:
+        _write_files(
+            source,
+            {
+                f"{dag_id}.py": (
+                    "from airflow import DAG\n"
+                    "from airflow.operators.bash import BashOperator\n"
+                    f"with DAG(dag_id={dag_id!r}) as dag:\n"
+                    "    run = BashOperator(task_id='run', bash_command='bash ./run.sh')\n"
+                )
+            },
+        )
+    output = tmp_path / "output"
+    airflow_convert(["--source-dir", str(source), "--output-dir", str(output)])
+    report = json.loads((output / ".work" / "translation_report.json").read_text(encoding="utf-8"))
+
+    assert report["airflow_source_root"] == str(source.absolute())
+    assert ("pipelines" in report) is (len(dag_ids) > 1)
+    moved = tmp_path / "moved"
+    shutil.copytree(source, moved)
+    rebuilt = agentic_contract._rebuild_airflow_report(moved, report, dbt_mode="static")
+    assert agentic_contract._source_reports_match(report, rebuilt, baseline_source=source, rebuilt_source=moved)
+
+
+@pytest.mark.parametrize(
+    ("operator", "structural"),
+    [
+        ("BranchPythonOperator", True),
+        ("@task.branch", True),
+        ("@task_group", True),
+        ("SubDagOperator", True),
+        ("BranchOfficeOperator", False),
+        ("GitBranchCheckoutOperator", False),
+    ],
+)
+def test_structural_operators_are_matched_by_exact_name(operator: str, structural: bool) -> None:
+    assert agentic_contract._operator_requires_graph_patch(operator) is structural

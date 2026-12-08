@@ -89,8 +89,17 @@ Package the reviewed report explicitly:
 
 Package replays the kept baseline and accepted candidates before writing bundle files. Missing, modified, or inconsistent evidence fails preflight.
 
-A reviewed report that intentionally retains placeholders returns `completed_with_reviewed_gaps` through MCP. Packaging the original deterministic report instead is an unreviewed decision and requires the separate `allow_unresolved_gaps=true` acknowledgment, which returns `packaged_with_unresolved_gaps`.
+## How a migration ends
 
-If no candidate was accepted (including after reset or declining all staged candidates), packaging a report with gaps requires explicit acknowledgment. Pass `allow_unresolved_gaps=true` to MCP package or resume; the status is `packaged_with_unresolved_gaps`. Both return `reviewed_count` and `unreviewed_count` so a partial review is visible separately from acceptance.
+Package and resume report `accepted_count` and `reviewed_count`, plus:
 
-Prepare compares the new source copy with the root recorded at conversion, so a different hosted temporary folder does not invalidate the report. If the whole tree exceeds the snapshot limits, prepare retries with Python files and the scripts, templates, and project paths recorded by translation. If that also fails, migrate reports why. Entries marked `prepare_unavailable` describe gap eligibility only: do not stage a candidate until prepare returns a fingerprint-bound envelope.
+- `unreviewed_count`: reviewable gaps not yet accepted or declined.
+- `unreviewable_count`: structural or source-level placeholders that a leaf candidate cannot replace.
+
+Through MCP, the status is one of:
+
+- `completed`: no gap is left.
+- `completed_with_reviewed_gaps`: a reviewed report in which every reviewable gap was accepted or declined, with placeholders left, such as declined or structural gaps. It packages without a flag.
+- `packaged_with_unresolved_gaps`: gaps were left unreviewed, which packaging accepts only with explicit acknowledgment: `allow_unresolved_gaps=true` through MCP, or `--allow-unresolved-gaps` on the CLI. This covers a partial review, a reset, and packaging the deterministic report without review.
+
+Prepare copies only what the deterministic report needs into its snapshot: the DAG files, the scripts, templates, modules, and dbt projects that translation recorded, and the package `__init__.py` files of recorded modules. Other files next to the DAGs, such as `.env` files or keys, are never copied. It compares the new copy with the source root recorded at conversion, so a different hosted temporary folder does not invalidate the report. If the snapshot still exceeds its limits, migrate reports why and lists the gaps that look leaf-resolvable under `potential_leaf_gaps`: do not stage a candidate until prepare returns a fingerprint-bound envelope.
