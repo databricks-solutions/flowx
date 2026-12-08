@@ -1077,7 +1077,7 @@ class TestTrailingWhitespaceFunctionCall:
         assert result is not None
         # Should hit the function-call branch (string wraps activity output).
         assert result.kind == "dab_ref"
-        assert "tasks.X.values" in result.value
+        assert result.value == "{{tasks.X.values.year}}"
 
 
 class TestItemSafeNav:

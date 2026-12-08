@@ -24,3 +24,15 @@ try:
 except ValueError:
     result = {"status_code": response.status_code, "text": response.text}
 
+def publish_task_value(key, value):
+    serialized = json.dumps(value, default=str)
+    if len(serialized.encode()) > 48000:
+        print(f"Skipping task value {key!r}: larger than the 48 KB limit")
+        return
+    dbutils.jobs.taskValues.set(key=key, value=json.loads(serialized))
+
+if isinstance(result, dict):
+    for key, value in result.items():
+        publish_task_value(key, value)
+publish_task_value("result", json.dumps(result))
+publish_task_value("statusCode", response.status_code)

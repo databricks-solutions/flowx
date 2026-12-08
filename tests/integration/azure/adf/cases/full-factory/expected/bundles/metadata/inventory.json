@@ -605,16 +605,50 @@
         }
       ],
       "name": "motif-rest-api-pagination"
+    },
+    {
+      "activities": [
+        {
+          "dependencies": [],
+          "name": "call-api",
+          "strategy": "deterministic",
+          "task_key": "call-api",
+          "type": "WebActivity"
+        },
+        {
+          "dependencies": [
+            {
+              "conditions": [
+                "Succeeded"
+              ],
+              "resolved": true,
+              "upstream": "call-api"
+            }
+          ],
+          "depends_on": [
+            "call-api"
+          ],
+          "name": "use-response",
+          "strategy": "deterministic",
+          "task_key": "use-response",
+          "type": "DatabricksNotebook"
+        }
+      ],
+      "lineage": {
+        "control_edges": [],
+        "data_edges": []
+      },
+      "name": "web-output-chain"
     }
   ],
   "source": "adf",
-  "source_graphs_sha256": "a9e2dddc7f8136be498ec38ca418e1845de0ee7c7bfd08e273a60c074b2800e5",
+  "source_graphs_sha256": "82a57a2ff6aefa6531682ff81548608d79d6fd035fc545e2a5878356a7a05cf6",
   "summary": {
-    "activity_count": 51,
+    "activity_count": 53,
     "agentic_count": 15,
     "coverage_pct": 100.0,
-    "deterministic_count": 36,
-    "pipeline_count": 8,
+    "deterministic_count": 38,
+    "pipeline_count": 9,
     "unsupported_count": 0
   }
 }

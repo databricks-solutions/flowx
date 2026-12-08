@@ -53,7 +53,7 @@ def test_strategy_counts_are_broad_and_stable(definitions) -> None:
     """Guard against accidentally shrinking the integration corpus."""
     counts = Counter(item.strategy.value for item in build_inventory(definitions).items)
 
-    assert counts["deterministic"] == 36
+    assert counts["deterministic"] == 38
     assert counts["agentic"] == 15
     assert counts["unsupported"] == 0
 

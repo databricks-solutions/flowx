@@ -21,7 +21,7 @@ df = (
 )
 
 # Write to Delta table
-(
+query = (
     df.writeStream.format("delta")
     .option("checkpointLocation", checkpoint_path)
     .option("mergeSchema", "true")
@@ -29,4 +29,8 @@ df = (
     .trigger(availableNow=True)
     .toTable(target_table)
 )
+query.awaitTermination()
+
+rows_copied = sum(progress["numInputRows"] for progress in query.recentProgress)
+dbutils.jobs.taskValues.set(key="rowsCopied", value=rows_copied)
 

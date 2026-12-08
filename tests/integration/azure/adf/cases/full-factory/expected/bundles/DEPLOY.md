@@ -1,6 +1,6 @@
 # Deploy
 
-This migration produced **8 bundle(s)** with packaging mode `per-pipeline`.
+This migration produced **9 bundle(s)** with packaging mode `per-pipeline`.
 
 ## Suggested deploy order
 
@@ -14,6 +14,7 @@ Deploy callees before their callers so each caller's `${var.<callee>}` job-id re
 6. `motif_incremental_watermark/`
 7. `motif_metadata_bulk_copy/`
 8. `motif_rest_api_pagination/`
+9. `web_output_chain/`
 
 ## Bundles
 
@@ -52,6 +53,10 @@ Pipelines: motif_metadata_bulk_copy
 ### `motif_rest_api_pagination/`
 
 Pipelines: motif_rest_api_pagination
+
+### `web_output_chain/`
+
+Pipelines: web_output_chain
 
 ## Automated ordered deploy
 

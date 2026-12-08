@@ -135,7 +135,26 @@ def _dispatch_stub_notebook(activity: NotebookActivity, filename: str) -> str:
         f"_passthrough_widgets = [w for w in dbutils.widgets.getAll() if w != '{_DISPATCH_STUB_WIDGET}']\n"
         "arguments = {name: dbutils.widgets.get(name) for name in _passthrough_widgets}\n"
         "\n"
-        "dbutils.notebook.run(target_notebook, timeout_seconds=0, arguments=arguments)\n"
+        "run_output = dbutils.notebook.run(target_notebook, timeout_seconds=0, arguments=arguments)\n"
+        "\n"
+        "import json\n"
+        "\n"
+        "\n"
+        "def publish_task_value(key, value):\n"
+        "    if len(json.dumps(value).encode()) > 48000:\n"
+        '        print(f"Skipping task value {key!r}: larger than the 48 KB limit")\n'
+        "        return\n"
+        "    dbutils.jobs.taskValues.set(key=key, value=value)\n"
+        "\n"
+        "\n"
+        "try:\n"
+        "    parsed_output = json.loads(run_output)\n"
+        "except ValueError:\n"
+        "    parsed_output = None\n"
+        "if isinstance(parsed_output, dict):\n"
+        "    for key, value in parsed_output.items():\n"
+        "        publish_task_value(key, value)\n"
+        "publish_task_value('runOutput', run_output)\n"
     )
 
 

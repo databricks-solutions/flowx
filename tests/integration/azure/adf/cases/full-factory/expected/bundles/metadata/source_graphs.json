@@ -2763,7 +2763,132 @@
           }
         }
       }
+    },
+    {
+      "name": "web-output-chain",
+      "source": "adf",
+      "parameters": {},
+      "variables": {},
+      "tags": [],
+      "tasks": [
+        {
+          "node_type": "SourceNode",
+          "source_id": "call-api",
+          "task_key": "call-api",
+          "concept": "gap",
+          "source": "adf",
+          "dependencies": [],
+          "data_reads": [],
+          "data_writes": [],
+          "name": "call-api",
+          "native_type": "WebActivity",
+          "properties": {
+            "strategy": "deterministic"
+          },
+          "raw": {
+            "name": "call-api",
+            "type": "WebActivity",
+            "typeProperties": {
+              "method": "GET",
+              "url": "https://example.invalid/flowx"
+            }
+          }
+        },
+        {
+          "node_type": "SourceNode",
+          "source_id": "use-response",
+          "task_key": "use-response",
+          "concept": "notebook",
+          "source": "adf",
+          "dependencies": [
+            {
+              "upstream": "call-api",
+              "conditions": [
+                "Succeeded"
+              ],
+              "resolved": true
+            }
+          ],
+          "data_reads": [],
+          "data_writes": [],
+          "name": "use-response",
+          "native_type": "DatabricksNotebook",
+          "properties": {
+            "strategy": "deterministic"
+          },
+          "raw": {
+            "dependsOn": [
+              {
+                "activity": "call-api",
+                "dependencyConditions": [
+                  "Succeeded"
+                ]
+              }
+            ],
+            "linkedServiceName": {
+              "referenceName": "databricks-parameterized",
+              "type": "LinkedServiceReference"
+            },
+            "name": "use-response",
+            "type": "DatabricksNotebook",
+            "typeProperties": {
+              "baseParameters": {
+                "record_id": {
+                  "type": "Expression",
+                  "value": "@activity('call-api').output.id"
+                }
+              },
+              "notebookPath": "/Shared/flowx/use-response"
+            }
+          }
+        }
+      ],
+      "lineage": {
+        "control_edges": [],
+        "data_edges": [],
+        "motifs": []
+      },
+      "raw": {
+        "name": "web-output-chain",
+        "properties": {
+          "activities": [
+            {
+              "name": "call-api",
+              "type": "WebActivity",
+              "typeProperties": {
+                "method": "GET",
+                "url": "https://example.invalid/flowx"
+              }
+            },
+            {
+              "dependsOn": [
+                {
+                  "activity": "call-api",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "linkedServiceName": {
+                "referenceName": "databricks-parameterized",
+                "type": "LinkedServiceReference"
+              },
+              "name": "use-response",
+              "type": "DatabricksNotebook",
+              "typeProperties": {
+                "baseParameters": {
+                  "record_id": {
+                    "type": "Expression",
+                    "value": "@activity('call-api').output.id"
+                  }
+                },
+                "notebookPath": "/Shared/flowx/use-response"
+              }
+            }
+          ]
+        }
+      }
     }
   ],
-  "document_sha256": "a9e2dddc7f8136be498ec38ca418e1845de0ee7c7bfd08e273a60c074b2800e5"
+  "document_sha256": "82a57a2ff6aefa6531682ff81548608d79d6fd035fc545e2a5878356a7a05cf6"
 }
