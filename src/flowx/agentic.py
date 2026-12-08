@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from flowx.dbt.bundle_files import project_files
+from flowx.dbt.bundle_files import project_file_paths
 from flowx.ir_serde import pipeline_to_dict
 from flowx.sources.airflow.loader import discover_dags, load_pipelines
 
@@ -1889,7 +1889,7 @@ def _source_snapshot(
             if candidate.is_dir():
                 # A recorded folder is a dbt project; only the files dbt reads are copied, never a .env or key.
                 if (candidate / "dbt_project.yml").is_file():
-                    yield from (candidate / path for path in project_files(candidate))
+                    yield from (candidate / path for path in project_file_paths(candidate))
             elif candidate.is_file():
                 yield candidate
 

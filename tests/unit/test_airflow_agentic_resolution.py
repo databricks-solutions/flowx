@@ -389,6 +389,8 @@ def test_prepare_copies_only_the_dbt_files_of_a_referenced_project(tmp_path: Pat
             "analytics/.env": "DBT_PASSWORD=secret\n",
             "analytics/deploy_key.pem": "-----BEGIN KEY-----\n",
             "analytics/profiles.yml": "analytics: {}\n",
+            "analytics/models/deploy_key.pem": "-----BEGIN KEY-----\n",
+            "analytics/models/.env": "DBT_PASSWORD=secret\n",
         },
     )
     output = tmp_path / "output"
@@ -426,6 +428,13 @@ def test_prepare_hashes_oversized_files_in_a_referenced_project_without_copying_
     data_file.parent.mkdir()
     data_file.write_bytes(b"x" * 32)
     monkeypatch.setattr(agentic_contract, "_MAX_SOURCE_SNAPSHOT_FILE_BYTES", 20)
+    read_bytes = Path.read_bytes
+
+    def refuse_oversized(path: Path) -> bytes:
+        assert path.name != "warehouse.csv", "the oversized seed was read whole before the size check"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse_oversized)
     output = tmp_path / "output"
 
     gaps = _prepare_source(source, output)
