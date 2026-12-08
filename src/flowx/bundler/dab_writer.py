@@ -29,6 +29,7 @@ from flowx.bundler.inner_job_params import normalize_value
 from flowx.bundler.notebook_writer import content_signature, write_notebooks
 from flowx.bundler.prereqs_writer import ManualParameter, build_prereqs, render_setup_md
 from flowx.bundler.setup_generator import generate_setup_tasks
+from flowx.dbt.bundle_files import credential_named_project_files
 from flowx.lineage_serde import data_asset_from_dict, lineage_from_dict
 from flowx.models.dab import DabNotebook, SecretInstruction, SetupTask
 from flowx.models.ir import (
@@ -65,6 +66,12 @@ from flowx.preparer.workspace_downloader import (
     enable_workspace_downloads,
     prompt_for_auth_if_missing,
     set_profile,
+)
+from flowx.skipped_dags import (
+    failed_airflow_pipelines,
+    skipped_dag_reference_count,
+    unpackaged_trigger_targets,
+    without_skipped_dag_references,
 )
 from flowx.utils import to_lowercase_key
 
@@ -518,6 +525,7 @@ def write_bundle_group(
     schema: str = "default",
     bundle_name: str | None = None,
     skipped_pipelines: list[str] | None = None,
+    left_out_dags: list[str] | None = None,
 ) -> list[Path]:
     """Writes one DAB bundle holding every workflow in *workflows*.
 
@@ -760,6 +768,13 @@ def write_bundle_group(
         for inner in workflow.inner_workflows:
             generated_notebooks.extend(inner.notebooks)
     generated_notebooks = _dedupe_notebooks(generated_notebooks)
+    flagged = credential_named_project_files(notebook.relative_path for notebook in generated_notebooks)
+    if flagged:
+        _warn(
+            "dbt projects",
+            f"Copied YAML files whose names mention secrets or credentials: {', '.join(flagged)}. Check that they "
+            "hold no credentials before deploying; the Databricks dbt task generates its own profile.",
+        )
 
     def _write_generated(notebooks: list[DabNotebook]) -> None:
         root_artifacts = [notebook for notebook in notebooks if _is_bundle_root_artifact(notebook)]
@@ -834,10 +849,11 @@ def write_bundle_group(
         pydabs_dbt_factories=pydabs_dbt_factory_configs,
         airflow_backfills=airflow_backfill_configs,
         skipped_pipelines=list(skipped_pipelines or []),
+        left_out_dags=list(left_out_dags or []),
         required_variables={
             name: declaration["description"]
             for name, declaration in databricks_yml_dict.get("variables", {}).items()
-            if name in _CLUSTER_VARIABLES and "default" not in declaration
+            if name in _REQUIRED_VARIABLE_NAMES and "default" not in declaration
         },
         synthetic_default_parameters=list(_synthetic_default_parameters),
     )
@@ -1065,9 +1081,8 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns a process exit code so the adapter can run this phase in-process (instead of spawning a
     second interpreter) and still propagate failures: ``0`` on success, ``1`` when the report has no
-    translated pipelines, ``2`` when workspace-file auth is required but unavailable, ``3`` when
-    every entry in the report was malformed (nothing left to package), and ``4`` when the bundle was written
-    without the Airflow DAGs that ``--skip-failed-dags`` left out.
+    translated pipelines, ``2`` when workspace-file auth is required but unavailable, and ``3`` when
+    every entry in the report was malformed (nothing left to package).
     """
     parser = argparse.ArgumentParser(
         description="Generate a Databricks Declarative Automation Bundle from a translation report.",
@@ -1182,7 +1197,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     review_counts: dict[str, int] = {}
-    skipped_dags = _failed_airflow_pipelines(args.report) if args.skip_failed_dags else []
+    skipped_dags = failed_airflow_pipelines(_read_report(args.report)) if args.skip_failed_dags else []
     report_failures = _report_reconciliation_failures(
         args.report,
         allow_unresolved_gaps=args.allow_unresolved_gaps,
@@ -1237,6 +1252,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not workflows:
         # Distinguish "every entry was malformed" (something to fix) from a genuinely empty report.
+        if skipped_dags:
+            print(
+                "No pipelines to package: every Airflow DAG failed reconciliation and --skip-failed-dags left "
+                "them all out.",
+                file=sys.stderr,
+            )
+            return 1
         if skipped_pipelines:
             print(
                 "No valid pipelines to package: every entry in the report was malformed.",
@@ -1287,6 +1309,7 @@ def main(argv: list[str] | None = None) -> int:
                 schema=args.schema,
                 bundle_name=combined_name,
                 skipped_pipelines=skipped_pipelines,
+                left_out_dags=skipped_dags,
             )
         )
         bundle_dirs = [args.output_dir]
@@ -1338,6 +1361,7 @@ def main(argv: list[str] | None = None) -> int:
                     schema=args.schema,
                     bundle_name=group_name,
                     skipped_pipelines=skipped_pipelines,
+                    left_out_dags=skipped_dags,
                 )
                 created_all.extend(created)
                 dirs.append(b_dir)
@@ -1412,7 +1436,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
     required = sorted(
-        {name for bundle_dir in bundle_dirs for name in _required_cluster_variables_in(bundle_dir / "databricks.yml")}
+        {name for bundle_dir in bundle_dirs for name in _required_variables_in(bundle_dir / "databricks.yml")}
     )
     print("\nNext steps:")
     print("  1. Review the generated notebooks in src/")
@@ -1426,19 +1450,18 @@ def main(argv: list[str] | None = None) -> int:
         print("  4. Deploy: databricks bundle deploy -t dev")
     if invariant_violations:
         return 1
-    # A bundle was written, but without the DAGs --skip-failed-dags left out.
-    return 4 if skipped_dags else 0
+    return 0
 
 
-def _required_cluster_variables_in(databricks_yml: Path) -> set[str]:
-    """Returns the required cluster variables a written ``databricks.yml`` declares."""
+def _required_variables_in(databricks_yml: Path) -> set[str]:
+    """Returns the required cluster and warehouse variables a written ``databricks.yml`` declares."""
     if not databricks_yml.is_file():
         return set()
     config = yaml.safe_load(databricks_yml.read_text(encoding="utf-8")) or {}
     variables = config.get("variables") or {}
     return {
         name
-        for name in _CLUSTER_VARIABLES
+        for name in _REQUIRED_VARIABLE_NAMES
         if isinstance(variables.get(name), dict) and "default" not in variables[name]
     }
 
@@ -2255,6 +2278,8 @@ def _wrap_pipeline_resource(resource: dict[str, Any]) -> dict[str, Any]:
 _VAR_REFERENCE_RE = re.compile(r"\$\{var\.([A-Za-z_][A-Za-z0-9_]*(?:-+[A-Za-z0-9_]+)*)\}")
 
 _CLUSTER_VARIABLES = frozenset({"node_type_id", "spark_version"})
+# Variables flowx declares without a default, which the user supplies for each target.
+_REQUIRED_VARIABLE_NAMES = _CLUSTER_VARIABLES | {"warehouse_id"}
 _BUILTIN_BUNDLE_VARIABLES = frozenset({"catalog", "schema"}) | _CLUSTER_VARIABLES
 
 
@@ -3030,6 +3055,7 @@ def _load_report(
         # pipeline, each already in the single-pipeline {"name", "tasks", ...} IR shape. Route each
         # through the same machinery the single-pipeline branch uses. Mirrors the adapter's
         # _load_pipelines (adapter/__main__.py) so both report consumers agree on this shape.
+        unpackaged_targets = unpackaged_trigger_targets(report, skipped_dags)
         for index, pipeline_dict in enumerate(report["pipelines"]):
             if isinstance(pipeline_dict, dict) and "tasks" in pipeline_dict and "name" in pipeline_dict:
                 # Excluded pipelines (e.g. --exclude-dag) emit no Job by design; drop them without
@@ -3037,7 +3063,9 @@ def _load_report(
                 if pipeline_dict.get("migration_status") == "excluded" or pipeline_dict["name"] in skipped_dags:
                     continue
                 if skipped_dags:
-                    pipeline_dict = _without_skipped_dag_references(pipeline_dict, skipped_dags)
+                    pipeline_dict = without_skipped_dag_references(
+                        pipeline_dict, skipped_dags, unpackaged_targets=unpackaged_targets
+                    )
                 workflows.append(_pipeline_dict_to_workflow(pipeline_dict))
             else:
                 # A non-conforming entry (corruption / an internal bug) is skipped so the other
@@ -3063,28 +3091,13 @@ def _load_report(
     return workflows, skipped
 
 
-def _failed_airflow_pipelines(report_path: Path) -> list[str]:
-    """Returns the names of the included Airflow pipelines in a report whose reconciliation failed.
-
-    A report that cannot be read returns nothing, so the preflight reports the problem itself.
-    """
+def _read_report(report_path: Path) -> Any:
+    """Returns a translation report's parsed JSON, or None when it cannot be read; the preflight reports why."""
     try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
+        with report_path.open(encoding="utf-8") as handle:
+            return json.load(handle)
     except (OSError, json.JSONDecodeError):
-        return []
-    if not isinstance(report, dict):
-        return []
-    entries = report["pipelines"] if isinstance(report.get("pipelines"), list) else [report]
-    return [
-        entry["name"]
-        for entry in entries
-        if isinstance(entry, dict)
-        and isinstance(entry.get("name"), str)
-        and isinstance(entry.get("tags"), dict)
-        and entry["tags"].get("source") == "airflow"
-        and entry.get("migration_status", "included") == "included"
-        and entry.get("reconciliation_status") == "failed"
-    ]
+        return None
 
 
 def _report_reconciliation_failures(
@@ -3099,7 +3112,8 @@ def _report_reconciliation_failures(
     Packaging is a security boundary for source reconciliation. A malformed report or an
     unrecognized status must fail closed rather than falling through as an empty/safe report.
     A failed Airflow pipeline named in *skipped_dags* is not a failure, since it is left out of
-    the bundle; every other check still applies to it.
+    the bundle; every other check still applies to it. A task that triggers it becomes a placeholder, which
+    counts as an unresolved gap, as for a DAG excluded with ``--exclude-dag``.
     """
     try:
         with report_path.open(encoding="utf-8") as handle:
@@ -3170,6 +3184,7 @@ def _report_reconciliation_failures(
     failures: list[str] = []
     airflow_statuses = {"verified", "verified_with_gaps", "verified_with_reviewed_resolutions", "failed"}
     required_airflow_audit_fields = {"source_file", "audited_activity_count", "transformations"}
+    unpackaged_targets = unpackaged_trigger_targets(report, skipped_dags) if skipped_dags else None
     for index, pipeline in enumerate(pipelines):
         label = f"pipeline[{index}]"
         if not isinstance(pipeline, dict):
@@ -3226,12 +3241,24 @@ def _report_reconciliation_failures(
             counts["unreviewable_count"] = counts.get("unreviewable_count", 0) + max(
                 airflow_placeholder_count(pipeline) - gap_count, 0
             )
+        # Placeholders this run adds for tasks that trigger a left-out DAG are unreviewed gaps too.
+        left_out_references = (
+            skipped_dag_reference_count(pipeline, skipped_dags, unpackaged_targets=unpackaged_targets)
+            if skipped_dags
+            else 0
+        )
+        counts["unreviewed_count"] = counts.get("unreviewed_count", 0) + left_out_references
         # A reviewed report packages once every gap in gaps.json is accepted or declined; the placeholders review
         # cannot reach stay, as reported in unreviewable_count.
         if gap_findings and not allow_unresolved_gaps and (not reviewed_airflow_report or counts["unreviewed_count"]):
             failures.append(
                 f"{label}: unresolved Airflow gaps need every reviewable gap accepted or declined, or "
                 "--allow-unresolved-gaps (allow_unresolved_gaps=true through MCP)"
+            )
+        elif left_out_references and not allow_unresolved_gaps:
+            failures.append(
+                f"{label}: tasks that trigger a DAG left out by --skip-failed-dags become placeholders, which "
+                "require --allow-unresolved-gaps (allow_unresolved_gaps=true through MCP)"
             )
         if status != "failed":
             continue
@@ -3250,81 +3277,6 @@ def _report_reconciliation_failures(
         else:
             failures.append(f"{pipeline.get('name', 'unknown')}: reconciliation_failed")
     return failures
-
-
-# Report task fields that hold nested task lists.
-_NESTED_TASK_LISTS = ("inner_activities", "if_true_activities", "if_false_activities", "default_activities")
-
-
-def _without_skipped_dag_references(pipeline_dict: dict[str, Any], skipped_dags: frozenset[str]) -> dict[str, Any]:
-    """Returns a copy of a report pipeline whose tasks that trigger a left-out DAG are placeholders.
-
-    The placeholder keeps the task's key and dependencies. The pipeline gains a gap finding per
-    replaced task, a ``verified`` status becomes ``verified_with_gaps``, and its schedule is paused,
-    since the job can no longer run as migrated.
-    """
-    skipped_by_key = {to_lowercase_key(name): name for name in skipped_dags}
-    replaced: list[tuple[str, str]] = []
-
-    def rewrite(tasks: list[Any]) -> list[Any]:
-        rewritten: list[Any] = []
-        for task in tasks:
-            if not isinstance(task, dict):
-                rewritten.append(task)
-                continue
-            if task.get("type") == "RunJobActivity" and task.get("job_name") in skipped_by_key:
-                skipped = skipped_by_key[task["job_name"]]
-                replaced.append((str(task.get("task_key", "")), skipped))
-                placeholder = {
-                    key: task[key] for key in ("name", "task_key", "depends_on", "description") if key in task
-                }
-                placeholder.update(
-                    {
-                        "type": "PlaceholderActivity",
-                        "original_type": "SkippedDagReference",
-                        "comment": (
-                            f"Airflow DAG {skipped!r} failed reconciliation and was left out of this bundle "
-                            "(--skip-failed-dags). Fix it and package it, then point this task at its job."
-                        ),
-                        "raw_definition": {"skipped_dag": skipped},
-                    }
-                )
-                rewritten.append(placeholder)
-                continue
-            task = dict(task)
-            for field in _NESTED_TASK_LISTS:
-                if isinstance(task.get(field), list):
-                    task[field] = rewrite(task[field])
-            if isinstance(task.get("cases"), list):
-                task["cases"] = [
-                    {**case, "activities": rewrite(case["activities"])}
-                    if isinstance(case, dict) and isinstance(case.get("activities"), list)
-                    else case
-                    for case in task["cases"]
-                ]
-            rewritten.append(task)
-        return rewritten
-
-    updated = {**pipeline_dict, "tasks": rewrite(list(pipeline_dict.get("tasks") or []))}
-    if not replaced:
-        return pipeline_dict
-    updated["not_translatable"] = [
-        *(pipeline_dict.get("not_translatable") or []),
-        *(
-            {
-                "code": "skipped_dag_reference",
-                "severity": "gap",
-                "message": f"Task {task_key!r} triggers Airflow DAG {skipped!r}, which was left out of this bundle.",
-                "details": {"task_key": task_key, "skipped_dag": skipped},
-            }
-            for task_key, skipped in replaced
-        ),
-    ]
-    if updated.get("reconciliation_status") == "verified":
-        updated["reconciliation_status"] = "verified_with_gaps"
-    if isinstance(updated.get("schedule"), dict):
-        updated["schedule"] = {**updated["schedule"], "pause_status": "PAUSED"}
-    return updated
 
 
 def _pipeline_dict_to_workflow(pipeline_dict: dict[str, Any]) -> PreparedWorkflow:

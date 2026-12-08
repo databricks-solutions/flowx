@@ -39,7 +39,7 @@ This phase runs one of two ways; run the **`setup`** skill first if you haven't.
   flowx(command="package", parameters={"output_dir": "<dir>", "report_path": "<optional>", "catalog": "<catalog>",
                                             "schema": "<schema>", "bundle_name": "<optional>", "profile": "<optional>",
                                             "download_workspace_files": true,
-                                            "allow_unresolved_gaps": false,
+                                            "allow_unresolved_gaps": false, "skip_failed_dags": false,
                                             "output_volume_path": "<optional /Volumes/... target>",
                                             "output_workspace_path": "<optional /Workspace/... target>"})
   flowx(command="workspace_paths", parameters={"source": "adf", "report_path": "...", "source_dir": "<optional source dir>"})
@@ -121,7 +121,7 @@ Regardless of mode, a single top-level `DEPLOY.md` is written describing every b
 cross-bundle dependencies, and a suggested callees-first deploy order. Use the `flowx-deploy` skill
 (`python -m flowx.adapter deploy`) to deploy the bundles in that order automatically.
 
-**Skip failed DAGs** (`--skip-failed-dags`). By default, package writes no bundle when any Airflow DAG failed reconciliation. With this flag, package leaves those DAGs out, packages the rest, prints which DAGs it left out, and exits 4 (the MCP result has `dags_left_out: true`) so the run does not read as a full success. A task that triggers a left-out DAG becomes a placeholder task that fails when it runs, and its job's schedule is paused. Ask the user before passing this flag, and tell them which DAGs were left out. To include those DAGs later, fix them and re-run discover, convert, and package.
+**Skip failed DAGs** (`--skip-failed-dags`). By default, package writes no bundle when any Airflow DAG failed reconciliation. With this flag, package leaves those DAGs out, as if they were excluded with `--exclude-dag`, packages the rest, prints which DAGs it left out, lists them under "Left-out DAGs" in SETUP.md, and exits 0, as it does after skipping malformed report entries. A task that triggers a left-out DAG becomes a placeholder that fails when it runs, its job's schedule is paused, and it counts as an unreviewed gap that needs `--allow-unresolved-gaps` (see below), since no agentic candidate can replace it. When a left-out file is a DAG generator, whose DAGs flowx cannot name, a trigger of any DAG that is not packaged becomes a placeholder too. MCP `migrate` with `skip_failed_dags` does the same by re-running discover and convert with the failed DAGs excluded, so the agentic review and `resume_agentic` see ordinary excluded DAGs. Through MCP the result lists the DAGs in `left_out_dags`, with `status: "packaged_without_failed_dags"` unless a stronger status below applies. Gaps in the left-out DAGs do not count toward the unresolved-gap preflight below; gaps in the DAGs that are packaged still do. Ask the user before passing this flag, and tell them which DAGs were left out. To include those DAGs later, fix them and re-run discover, convert, and package.
 
 ### Step 2.5 — Detect workspace artifacts and authenticate
 
