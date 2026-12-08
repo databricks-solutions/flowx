@@ -1934,17 +1934,24 @@ def _source_reports_match(
             raise AgenticContractError("Invalid Airflow translation report source root")
         baseline_root = Path(recorded_root)
     rebuilt_root = rebuilt_source.parent if is_file else rebuilt_source
-    return _canonicalize_source_paths(baseline, baseline_root) == _canonicalize_source_paths(rebuilt, rebuilt_root)
+    # A DAG can name a file inside its own folder by absolute path, such as a dbt cwd, which a rebuild from a
+    # copy still reads at the original place. Those files are hashed into the snapshot like any other, so a path
+    # under the baseline's root counts as one under the rebuilt root.
+    return _canonicalize_source_paths(baseline, baseline_root) == _canonicalize_source_paths(
+        rebuilt, rebuilt_root, baseline_root
+    )
 
 
-def _canonicalize_source_paths(value: Any, source_root: Path) -> Any:
+def _canonicalize_source_paths(value: Any, *source_roots: Path) -> Any:
     if isinstance(value, dict):
-        return {key: _canonicalize_source_paths(item, source_root) for key, item in value.items()}
+        return {key: _canonicalize_source_paths(item, *source_roots) for key, item in value.items()}
     if isinstance(value, list):
-        return [_canonicalize_source_paths(item, source_root) for item in value]
+        return [_canonicalize_source_paths(item, *source_roots) for item in value]
     if not isinstance(value, str):
         return value
-    roots = sorted({str(source_root.absolute()), str(source_root.resolve())}, key=len, reverse=True)
+    roots = sorted(
+        {str(path) for root in source_roots for path in (root.absolute(), root.resolve())}, key=len, reverse=True
+    )
     normalized = value
     for root in roots:
         boundary = re.compile(re.escape(root) + r"""(?=$|[/\\\s'"]|[.,;:)\]}](?=\s|$|['"]))""")

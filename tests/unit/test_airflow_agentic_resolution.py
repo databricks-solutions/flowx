@@ -1908,6 +1908,33 @@ def test_a_placeholder_with_no_gap_to_review_is_unreviewable(tmp_path: Path) -> 
     assert (counts["reviewed_count"], counts["unreviewed_count"], counts["unreviewable_count"]) == (1, 0, 1)
 
 
+def test_prepare_and_apply_accept_a_dbt_cwd_that_names_a_project_in_the_dag_folder_by_absolute_path(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "dags"
+    project = source / "dbt_proj"
+    _write_files(
+        source,
+        {
+            "dbt_proj/dbt_project.yml": "name: proj\n",
+            "dbt_proj/models/orders.sql": "select 1\n",
+            "dag.py": (
+                "from airflow import DAG\n"
+                "from airflow.operators.bash import BashOperator\n"
+                "from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator\n"
+                "with DAG(dag_id='absolute_dbt') as dag:\n"
+                f"    run = BashOperator(task_id='run', bash_command='dbt run', cwd={str(project)!r})\n"
+                "    pod = KubernetesPodOperator(task_id='pod', image='python:3.12')\n"
+            ),
+        },
+    )
+    output = tmp_path / "output"
+    gaps = _prepare_source(source, output)
+
+    assert _stage(output, _candidate(gaps[0])) == 0
+    assert _apply_first(output, gaps) == 0
+
+
 def test_apply_asks_for_a_new_prepare_when_the_workspace_copied_the_whole_folder(tmp_path: Path, capsys) -> None:
     _, output, gaps = _prepare_dag_folder(tmp_path)
     assert _stage(output, _candidate(gaps[0])) == 0
