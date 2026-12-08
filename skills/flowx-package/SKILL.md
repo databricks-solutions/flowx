@@ -257,6 +257,7 @@ Show the user what was generated:
     profile_report.csv
     <pipeline>.arm.json               # verbatim original ADF/ARM source
     configuration.json                # the collected configuration answers
+    packaged_resources.json           # the resource YAMLs the last package run wrote
   # .work/ (transient translation report + IR) is pruned after a successful build
 ```
 
@@ -378,5 +379,6 @@ All under the shared `<output_dir>`:
 | `metadata/profile_report.csv` | Per-pipeline complexity report (from profile) |
 | `metadata/<pipeline>.arm.json` | Verbatim original ADF/ARM source (from discover) |
 | `metadata/configuration.json` | Collected configuration answers (from modify) |
+| `metadata/packaged_resources.json` | The resource YAMLs the last package run wrote. The next run removes any of them it does not write again, such as the job of a DAG now excluded or left out, and keeps resource files flowx did not write. A damaged record, or an earlier resource YAML under a symlinked folder that package cannot remove safely, stops package before it writes anything |
 
 > **Notification destinations.** When a `activity_and_notify` motif was opted into a Slack/Teams/PagerDuty/Generic-Webhook destination, the destination is created (or reused by display name) via the SDK at **prompt time** (the `modify` phase), and its resolved id is carried in the report; package simply wires that id into the task's `webhook_notifications`. If the report has no pre-resolved id (creation was deferred or failed earlier), package retries the create; failing that — e.g. no workspace auth — a `notification_destination` setup task is emitted in SETUP.md instead and the task ships without notifications. Email destinations use raw `email_notifications` and never create an SDK destination.

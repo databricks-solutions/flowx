@@ -1,0 +1,6 @@
+[
+  "motif_activity_and_notify/resources/motif_activity_and_notify.yml",
+  "motif_incremental_watermark/resources/motif_incremental_watermark.yml",
+  "motif_metadata_bulk_copy/resources/motif_metadata_bulk_copy.yml",
+  "motif_rest_api_pagination/resources/motif_rest_api_pagination.yml"
+]

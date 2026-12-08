@@ -1218,6 +1218,15 @@ def main(argv: list[str] | None = None) -> int:
         for failure in report_failures:
             print(f"  - {failure}", file=sys.stderr)
         return 1
+    packaged_resources, record_error = _read_packaged_resources(args.output_dir)
+    if record_error:
+        print(
+            f"Error: {record_error}; no bundle files were written. Package removes the resource YAMLs it recorded "
+            "there and no longer writes, so fix the record, or delete it and remove stale resource YAMLs by hand, "
+            "or re-run discover, convert, and package.",
+            file=sys.stderr,
+        )
+        return 1
 
     if args.profile:
         set_profile(args.profile)
@@ -1275,6 +1284,7 @@ def main(argv: list[str] | None = None) -> int:
     shared_airflow_bundle = len(workflows) > 1 and all(workflow.source == "airflow" for workflow in workflows)
 
     all_created: list[Path] = []
+    staged_resources: set[str] = set()
     bundle_dirs: list[Path] = []
 
     if shared_airflow_bundle:
@@ -1300,6 +1310,9 @@ def main(argv: list[str] | None = None) -> int:
                     "violation(s); no bundle files were written.",
                     file=sys.stderr,
                 )
+                return 1
+            staged_resources = _staged_resources(staging_root)
+            if not _check_stale_resources(args.output_dir, packaged_resources, staged_resources):
                 return 1
         all_created.extend(
             write_bundle_group(
@@ -1395,6 +1408,9 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            staged_resources = _staged_resources(Path(temporary))
+            if not _check_stale_resources(args.output_dir, packaged_resources, staged_resources):
+                return 1
 
         group_created, bundle_dirs = _write_groups(args.output_dir, announce=True)
         all_created.extend(group_created)
@@ -1410,6 +1426,9 @@ def main(argv: list[str] | None = None) -> int:
         deploy_path.write_text(deploy_md, encoding="utf-8")
         all_created.append(deploy_path.resolve())
         print(f"  DEPLOY.md: deploy order for {len(groups)} bundle(s)")
+
+    for removed in _remove_stale_resources(args.output_dir, packaged_resources, staged_resources):
+        print(f"Removed {removed}, which an earlier package run wrote and this run did not")
 
     # Tier-0 structural check over the emitted bundle(s): duplicate task keys / job params,
     # dangling depends_on, undeclared {{job.parameters.X}}, leaked YAML anchors. Source-agnostic.
@@ -1451,6 +1470,114 @@ def main(argv: list[str] | None = None) -> int:
     if invariant_violations:
         return 1
     return 0
+
+
+_PACKAGED_RESOURCES = Path("metadata") / "packaged_resources.json"
+
+
+def _is_resource_entry(relative: object) -> bool:
+    """Returns whether *relative* names a resource YAML a package run writes: ``[<bundle>/]resources/<name>.yml``."""
+    if not isinstance(relative, str):
+        return False
+    path = PurePosixPath(relative)
+    return (
+        not path.is_absolute()
+        and ".." not in path.parts
+        and len(path.parts) in {2, 3}
+        and path.parent.name == "resources"
+        and path.suffix == ".yml"
+    )
+
+
+def _read_packaged_resources(output_dir: Path) -> tuple[list[str], str | None]:
+    """Returns the resource YAMLs the last package run recorded, or an error when the record is damaged.
+
+    No record, as before a first run, means no earlier resources. A record that cannot be read or does not list
+    resource YAML paths is an error, since cleanup would otherwise silently keep the jobs it should remove.
+    """
+    record = output_dir / _PACKAGED_RESOURCES
+    if not record.exists() and not record.is_symlink():
+        return [], None
+    try:
+        entries = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        return [], f"{record} cannot be read: {error}"
+    if not isinstance(entries, list) or not all(_is_resource_entry(entry) for entry in entries):
+        return [], f"{record} must be a list of resources/<name>.yml paths"
+    return entries, None
+
+
+def _staged_resources(staging_root: Path) -> set[str]:
+    """Returns the resource YAMLs a staged bundle holds, relative to *staging_root*."""
+    return {
+        path.relative_to(staging_root).as_posix()
+        for path in staging_root.rglob("*.yml")
+        if _is_resource_entry(path.relative_to(staging_root).as_posix())
+    }
+
+
+def _unremovable_resources(output_dir: Path, previous: list[str], written: set[str]) -> list[str]:
+    """Returns the recorded resource YAMLs that this run does not write and cannot safely remove.
+
+    An entry under a symlinked folder is one, since removing it would change files outside *output_dir*.
+    """
+    root = output_dir.resolve()
+    blocked: list[str] = []
+    for relative in previous:
+        if relative in written:
+            continue
+        path = root / relative
+        folders = [root / folder for folder in PurePosixPath(relative).parents if str(folder) != "."]
+        if any(folder.is_symlink() for folder in folders) or (
+            path.exists() and not path.is_symlink() and path.is_dir()
+        ):
+            blocked.append(relative)
+    return blocked
+
+
+def _check_stale_resources(output_dir: Path, previous: list[str], written: set[str]) -> bool:
+    """Prints an error and returns False when a run writing *written* would leave a stale resource YAML it cannot
+    remove."""
+    blocked = _unremovable_resources(output_dir, previous, written)
+    if blocked:
+        print(
+            f"Error: earlier resource YAML(s) {', '.join(blocked)} would still deploy, and package cannot remove "
+            "them safely because they sit under a symlinked folder; no bundle files were written. Remove them by "
+            "hand, or replace the symlink with a plain folder, then re-run package.",
+            file=sys.stderr,
+        )
+    return not blocked
+
+
+def _remove_stale_resources(output_dir: Path, previous: list[str], written: set[str]) -> list[str]:
+    """Removes the resource YAMLs an earlier package run wrote into *output_dir* that this run did not write.
+
+    A bundle deploys every ``resources/*.yml``, so a job left from an earlier run, such as one for a DAG that is
+    now excluded or left out, would still deploy. Package records the resource YAMLs it writes, *written*, as
+    paths inside the bundle, even when a folder on the way is a symlink, in ``metadata/packaged_resources.json``
+    and removes only the recorded entries, so files flowx did not write stay.
+    A recorded entry that is now a symlink is removed as a link, never its target. An entry package cannot
+    remove safely stops package before it writes (see :func:`_check_stale_resources`); any such entry still
+    found here is kept in the record. Returns the removed paths, relative to *output_dir*.
+    """
+    root = output_dir.resolve()
+    blocked = set(_unremovable_resources(output_dir, previous, written))
+    removed: list[str] = []
+    for relative in previous:
+        if relative in written or relative in blocked:
+            continue
+        path = root / relative
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            removed.append(relative)
+    record = root / _PACKAGED_RESOURCES
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=record.parent, prefix=f".{record.name}.", delete=False
+    ) as handle:
+        handle.write(json.dumps(sorted(written | blocked), indent=2) + "\n")
+    Path(handle.name).replace(record)
+    return removed
 
 
 def _required_variables_in(databricks_yml: Path) -> set[str]:

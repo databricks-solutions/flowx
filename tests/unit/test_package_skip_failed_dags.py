@@ -85,6 +85,109 @@ def test_task_triggering_a_left_out_dag_becomes_a_placeholder_and_pauses_its_job
     assert job["schedule"]["pause_status"] == "PAUSED"
 
 
+def test_repackaging_removes_the_job_of_a_dag_that_is_now_left_out(tmp_path: Path) -> None:
+    valid_bad = _GOOD.replace("'good'", "'bad'")
+    output = _convert(tmp_path, {"good.py": _GOOD, "bad.py": valid_bad})
+    assert _package(output) == 0
+    assert (output / "resources" / "bad.yml").is_file()
+    (output / "resources" / "custom.yml").write_text("resources: {}\n", encoding="utf-8")
+
+    (tmp_path / "dags" / "bad.py").write_text(_BAD, encoding="utf-8")
+    convert_main(["--source-dir", str(tmp_path / "dags"), "--output-dir", str(output)])
+
+    assert _package(output, "--skip-failed-dags") == 0
+    assert sorted(path.name for path in (output / "resources").glob("*.yml")) == ["custom.yml", "good.yml"]
+
+
+def _packaged_twice(tmp_path: Path, between) -> Path:
+    output = _convert(tmp_path, {"good.py": _GOOD, "bad.py": _GOOD.replace("'good'", "'bad'")})
+    assert _package(output) == 0
+    between(output)
+    (tmp_path / "dags" / "bad.py").write_text(_BAD, encoding="utf-8")
+    convert_main(["--source-dir", str(tmp_path / "dags"), "--output-dir", str(output)])
+    return output
+
+
+def test_repackaging_removes_a_recorded_symlink_but_not_its_target(tmp_path: Path) -> None:
+    def link_to_custom(output: Path) -> None:
+        (output / "resources" / "custom.yml").write_text("resources: {}\n", encoding="utf-8")
+        (output / "resources" / "bad.yml").unlink()
+        (output / "resources" / "bad.yml").symlink_to("custom.yml")
+
+    output = _packaged_twice(tmp_path, link_to_custom)
+
+    assert _package(output, "--skip-failed-dags") == 0
+    assert not (output / "resources" / "bad.yml").is_symlink()
+    assert (output / "resources" / "custom.yml").read_text(encoding="utf-8") == "resources: {}\n"
+
+
+def test_a_stale_resource_under_a_symlinked_folder_stops_package(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+
+    def link_resources(output: Path) -> None:
+        (output / "resources").rename(elsewhere)
+        (output / "resources").symlink_to(elsewhere)
+
+    output = _packaged_twice(tmp_path, link_resources)
+    record = (output / "metadata" / "packaged_resources.json").read_text(encoding="utf-8")
+    capsys.readouterr()
+
+    assert _package(output, "--skip-failed-dags") == 1
+    assert "resources/bad.yml" in capsys.readouterr().err
+    assert (elsewhere / "bad.yml").is_file()
+    assert (output / "metadata" / "packaged_resources.json").read_text(encoding="utf-8") == record
+
+
+def test_a_stale_resource_under_a_symlinked_folder_stops_a_combined_airflow_bundle(tmp_path: Path) -> None:
+    other = _GOOD.replace("'good'", "'other'")
+    output = _convert(tmp_path, {"good.py": _GOOD, "other.py": other, "bad.py": _GOOD.replace("'good'", "'bad'")})
+    assert _package(output) == 0
+    elsewhere = tmp_path / "elsewhere"
+    (output / "resources").rename(elsewhere)
+    (output / "resources").symlink_to(elsewhere)
+    (tmp_path / "dags" / "bad.py").write_text(_BAD, encoding="utf-8")
+    convert_main(["--source-dir", str(tmp_path / "dags"), "--output-dir", str(output)])
+
+    assert _package(output, "--skip-failed-dags") == 1
+    assert (elsewhere / "bad.yml").is_file()
+
+
+def test_a_resource_written_through_a_symlinked_folder_is_tracked(tmp_path: Path) -> None:
+    output = _convert(tmp_path, {"good.py": _GOOD})
+    assert _package(output) == 0
+    elsewhere = tmp_path / "elsewhere"
+    (output / "resources").rename(elsewhere)
+    (output / "resources").symlink_to(elsewhere)
+    (tmp_path / "dags" / "bad.py").write_text(_GOOD.replace("'good'", "'bad'"), encoding="utf-8")
+    convert_main(["--source-dir", str(tmp_path / "dags"), "--output-dir", str(output)])
+    assert _package(output) == 0
+    record = json.loads((output / "metadata" / "packaged_resources.json").read_text(encoding="utf-8"))
+    assert record == ["resources/bad.yml", "resources/good.yml"]
+
+    (tmp_path / "dags" / "bad.py").write_text(_BAD, encoding="utf-8")
+    convert_main(["--source-dir", str(tmp_path / "dags"), "--output-dir", str(output)])
+
+    assert _package(output, "--skip-failed-dags") == 1
+    assert (elsewhere / "bad.yml").is_file()
+
+
+@pytest.mark.parametrize("record", ["not json", '{"resources/bad.yml": 1}', '["../outside.yml"]'])
+def test_a_damaged_resource_record_stops_package(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], record: str
+) -> None:
+    def damage(output: Path) -> None:
+        (output / "metadata" / "packaged_resources.json").write_text(record, encoding="utf-8")
+
+    output = _packaged_twice(tmp_path, damage)
+    capsys.readouterr()
+
+    assert _package(output, "--skip-failed-dags") == 1
+    assert "packaged_resources.json" in capsys.readouterr().err
+    assert (output / "resources" / "bad.yml").is_file()
+
+
 def test_skip_failed_dags_exits_zero_when_nothing_failed(tmp_path: Path) -> None:
     output = _convert(tmp_path, {"good.py": _GOOD})
 
