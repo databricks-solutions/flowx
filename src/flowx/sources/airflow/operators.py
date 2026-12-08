@@ -781,13 +781,14 @@ def _dbt_command_activity(ctx: OperatorContext, dbt: shell_dbt.ShellDbt) -> Acti
             "the task.",
             {"dbt_commands": dbt.commands, "dbt_project_dir": dbt.project_dir, "environment_variables": environment},
         )
-    outside = bundle_files.local_packages_outside(local_project)
+    outside = bundle_files.unportable_local_packages(local_project)
     if outside:
         return _placeholder(
             ctx,
             f"This {ctx.operator} runs dbt project {dbt.project_dir}, which installs local package(s) "
-            f"{', '.join(outside)} from outside the project folder, so the bundle cannot carry them. Move them into "
-            "the project or publish them as packages, then translate the task.",
+            f"{', '.join(outside)} from outside the project folder or by absolute path, so the bundle cannot carry "
+            "them. Move them into the project and name them by a path relative to it, or publish them as packages, "
+            "then translate the task.",
             {"dbt_commands": dbt.commands, "dbt_project_dir": dbt.project_dir, "local_packages": outside},
         )
     commands = bundle_files.task_commands(dbt.commands, local_project)

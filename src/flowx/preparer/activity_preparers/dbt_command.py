@@ -15,9 +15,9 @@ from flowx.bundler.constants import DEFAULT_JOB_CLUSTER_KEY
 from flowx.dbt.bundle_files import (
     DBT_PACKAGES,
     MAX_TASK_COMMANDS,
-    local_packages_outside,
     project_artifacts,
     task_commands,
+    unportable_local_packages,
 )
 from flowx.models.dab import DabNotebook
 from flowx.preparer.workflow_preparer import PreparedActivity, build_common_task_fields
@@ -72,7 +72,7 @@ def prepare(activity: DbtCommandActivity, *, scope: str = "") -> PreparedActivit
     project = Path(activity.project_dir).expanduser()
     if not (project / "dbt_project.yml").is_file():
         return _missing_project(activity)
-    outside = local_packages_outside(project)
+    outside = unportable_local_packages(project)
     if outside:
         return _failing_task(
             activity,
@@ -80,8 +80,9 @@ def prepare(activity: DbtCommandActivity, *, scope: str = "") -> PreparedActivit
             title="dbt local packages outside the project",
             message=(
                 f"dbt project {activity.project_dir} installs local package(s) {', '.join(outside)} from outside "
-                "the project folder, which the bundle cannot carry. Move them into the project or publish them as "
-                "packages, re-run flowx package, and redeploy."
+                "the project folder or by absolute path, which the bundle cannot carry. Move them into the project "
+                "and name them by a path relative to it, or publish them as packages, re-run flowx package, and "
+                "redeploy."
             ),
         )
     commands = task_commands(activity.commands, project)

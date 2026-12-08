@@ -9,6 +9,7 @@ import yaml
 
 from flowx.bundler.dab_writer import main as package_main
 from flowx.bundler.dab_writer import pipeline_dict_to_ir, write_bundle
+from flowx.dbt import bundle_files
 from flowx.ir_serde import pipeline_to_dict
 from flowx.models.ir import DbtCommandActivity, NotebookActivity, Pipeline, PlaceholderActivity
 from flowx.preparer.workflow_preparer import prepare_workflow
@@ -534,6 +535,56 @@ def test_local_package_inside_the_project_is_copied(tmp_path: Path) -> None:
 
     copied = next((out / "src" / "dbt_projects").iterdir())
     assert (copied / "internal_pkg" / "dbt_project.yml").is_file()
+
+
+def test_local_packages_that_local_packages_declare_are_copied(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"packages.yml": "packages:\n  - local: packages/first\n"})
+    for name, declares in (("first", "packages:\n  - local: packages/second\n"), ("second", "")):
+        (project / "packages" / name).mkdir(parents=True)
+        (project / "packages" / name / "dbt_project.yml").write_text(f"name: {name}\n", encoding="utf-8")
+        if declares:
+            (project / "packages" / name / "packages.yml").write_text(declares, encoding="utf-8")
+    _, out = _bundle(
+        tmp_path, DbtCommandActivity(name="t", task_key="t", commands=["dbt run"], project_dir=str(project))
+    )
+
+    copied = next((out / "src" / "dbt_projects").iterdir())
+    assert (copied / "packages" / "second" / "dbt_project.yml").is_file()
+
+
+def test_local_packages_that_declare_each_other_are_copied_once(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"packages.yml": "packages:\n  - local: first\n"})
+    for name, other in (("first", "second"), ("second", "first")):
+        (project / name).mkdir()
+        (project / name / "packages.yml").write_text(f"packages:\n  - local: {other}\n", encoding="utf-8")
+
+    assert bundle_files.local_packages(project) == ["first", "second"]
+
+
+def test_local_package_a_local_package_declares_outside_the_project_is_a_gap(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"packages.yml": "packages:\n  - local: first\n"})
+    (project / "first").mkdir()
+    (project / "first" / "packages.yml").write_text("packages:\n  - local: ../shared\n", encoding="utf-8")
+
+    pipeline = _load(tmp_path, f"BashOperator(task_id='t', bash_command='dbt run', cwd={str(project)!r})")
+
+    task = _task(pipeline)
+    assert isinstance(task, PlaceholderActivity)
+    assert task.raw_definition["local_packages"] == ["../shared"]
+
+
+def test_local_package_named_by_absolute_path_is_a_gap_even_inside_the_project(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "internal_pkg").mkdir()
+    absolute = str(project / "internal_pkg")
+    (project / "packages.yml").write_text(f"packages:\n  - local: {absolute}\n", encoding="utf-8")
+
+    pipeline = _load(tmp_path, f"BashOperator(task_id='t', bash_command='dbt run', cwd={str(project)!r})")
+
+    task = _task(pipeline)
+    assert isinstance(task, PlaceholderActivity)
+    assert task.raw_definition["local_packages"] == [absolute]
+    assert "by absolute path" in task.comment
 
 
 def test_local_package_outside_the_project_is_a_gap(tmp_path: Path) -> None:

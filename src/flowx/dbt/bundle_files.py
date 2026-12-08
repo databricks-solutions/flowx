@@ -139,19 +139,48 @@ def declares_packages(project: Path) -> bool:
     return entries is None or bool(entries)
 
 
-def local_packages(project: Path) -> list[str]:
-    """Returns the folders of the project's ``local:`` packages, as written, which ``dbt deps`` copies from."""
+def _local_entries(declaring: Path) -> list[str]:
     return [
         entry["local"]
-        for entry in _package_entries(project) or []
+        for entry in _package_entries(declaring) or []
         if isinstance(entry, dict) and isinstance(entry.get("local"), str)
     ]
 
 
-def local_packages_outside(project: Path) -> list[str]:
-    """Returns the ``local:`` package folders that lie outside the project, so the bundle cannot carry them."""
+def local_packages(project: Path) -> list[str]:
+    """Returns the folders of the ``local:`` packages ``dbt deps`` installs for a project, as written.
+
+    That includes the local packages that local packages inside the project declare in turn. dbt resolves every
+    ``local:`` path against the root project, so each folder is relative to *project* unless written absolute.
+    """
     root = project.resolve()
-    return [folder for folder in local_packages(project) if not (project / folder).resolve().is_relative_to(root)]
+    folders: list[str] = []
+    visited = {root}
+    pending = [project]
+    while pending:
+        for folder in _local_entries(pending.pop(0)):
+            if folder in folders:
+                continue
+            folders.append(folder)
+            source = (project / folder).resolve()
+            if not Path(folder).is_absolute() and source.is_relative_to(root) and source not in visited:
+                visited.add(source)
+                pending.append(source)
+    return folders
+
+
+def unportable_local_packages(project: Path) -> list[str]:
+    """Returns the ``local:`` package folders a bundle cannot carry as written.
+
+    That is a folder outside the project, and a folder given by absolute path, which names a place on the machine
+    the project came from even when it lies inside the project.
+    """
+    root = project.resolve()
+    return [
+        folder
+        for folder in local_packages(project)
+        if Path(folder).is_absolute() or not (project / folder).resolve().is_relative_to(root)
+    ]
 
 
 def task_commands(commands: list[str], project: Path) -> list[str]:
@@ -183,7 +212,7 @@ def _project_folders(project: Path, settings: dict, *, include_packages: bool = 
             if isinstance(folder, str) and folder not in folders:
                 folders.append(folder)
     for folder in local_packages(project):
-        if folder not in folders:
+        if not Path(folder).is_absolute() and folder not in folders:
             folders.append(folder)
     if include_packages:
         folders.append(_packages_folder(settings))
