@@ -24,6 +24,7 @@ from typing import Any
 from flowx.dbt.bundle_files import project_file_paths
 from flowx.ir_serde import pipeline_to_dict
 from flowx.sources.airflow.loader import discover_dags, load_pipelines
+from flowx.sources.airflow.source_tree import mark_output_folder
 
 CONTRACT_VERSION = "1"
 PROVIDER_NAME = "airflow-to-dabs"
@@ -427,6 +428,7 @@ def prepare_airflow_resolutions(
         raise AgenticContractError(f"Deterministic report contains invalid JSON: {error}") from error
     _require_airflow_baseline(baseline)
 
+    mark_output_folder(output_dir)
     references = _snapshot_selection(baseline, requested_source_path)
     source_files, omitted_source_files = _source_snapshot(
         source_path, excluded_roots=(output_dir,), references=references
@@ -620,6 +622,7 @@ def apply_airflow_resolutions(
     baseline = json.loads(baseline_bytes)
 
     _verify_snapshot(workspace, manifest)
+    mark_output_folder(output_dir)
     prepared_source = Path(manifest["source_path"])
     if source_path is None and not prepared_source.exists():
         raise AgenticContractError(
@@ -1889,7 +1892,11 @@ def _source_snapshot(
             if candidate.is_dir():
                 # A recorded folder is a dbt project; only the files dbt reads are copied, never a .env or key.
                 if (candidate / "dbt_project.yml").is_file():
-                    yield from (candidate / path for path in project_file_paths(candidate))
+                    yield from (
+                        candidate / path
+                        for path in project_file_paths(candidate)
+                        if not any((candidate / path).resolve().is_relative_to(folder) for folder in excluded)
+                    )
             elif candidate.is_file():
                 yield candidate
 

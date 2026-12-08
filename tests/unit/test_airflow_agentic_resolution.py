@@ -15,7 +15,8 @@ from flowx.agentic import AgenticContractError, _validate_candidate, summarize_p
 from flowx.bundler.dab_writer import main as package_main
 from flowx.reporting.coverage import build_coverage_rows
 from flowx.sources.airflow.convert import main as airflow_convert
-from flowx.sources.airflow.loader import load_airflow_dag
+from flowx.sources.airflow.loader import discover_dags, load_airflow_dag
+from flowx.sources.airflow.source_tree import mark_output_folder
 
 
 def _write_source(tmp_path: Path, *, two_tasks: bool = False) -> Path:
@@ -2245,3 +2246,58 @@ def test_report_records_its_source_root_and_reproduces_from_a_moved_copy(tmp_pat
 )
 def test_structural_operators_are_matched_by_exact_name(operator: str, structural: bool) -> None:
     assert agentic_contract._operator_requires_graph_patch(operator) is structural
+
+
+_DBT_AND_SSH_DAG = (
+    "from airflow import DAG\n"
+    "from airflow.operators.bash import BashOperator\n"
+    "from airflow.providers.ssh.operators.ssh import SSHOperator\n"
+    "with DAG(dag_id='dbt_and_ssh') as dag:\n"
+    "    dbt = BashOperator(task_id='dbt', bash_command='dbt run', cwd='/opt/airflow/dags/analytics')\n"
+    "    ssh = SSHOperator(task_id='ssh', ssh_conn_id='prod', command='ls')\n"
+)
+
+
+def test_apply_succeeds_for_a_dbt_dag_with_output_nested_in_the_source(tmp_path: Path) -> None:
+    source = tmp_path / "dags"
+    _write_files(
+        source,
+        {
+            "dag.py": _DBT_AND_SSH_DAG,
+            "analytics/dbt_project.yml": "name: analytics\n",
+            "analytics/models/m.sql": "select 1\n",
+        },
+    )
+    output = source / "flowx_output"
+    gaps = _prepare_source(source, output)
+    assert _stage(output, _candidate(gaps[0])) == 0
+
+    accept = ["resolve-agentic", "apply", "--source", "airflow", "--output-dir", str(output)]
+    assert adapter_main([*accept, "--accept-gap", gaps[0]["gap_id"]]) == 0
+
+
+def test_prepare_skips_an_output_folder_inside_a_referenced_dbt_project(tmp_path: Path) -> None:
+    source = tmp_path / "dags"
+    _write_files(
+        source,
+        {
+            "dag.py": _DBT_AND_SSH_DAG,
+            "analytics/dbt_project.yml": "name: analytics\n",
+            "analytics/models/m.sql": "select 1\n",
+        },
+    )
+    output = source / "analytics" / "models" / "out"
+    _write_files(output, {"generated.sql": "select 2\n"})
+
+    _prepare_source(source, output)
+
+    snapshot = output / ".work" / "agentic" / "source"
+    copied = sorted(path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*") if path.is_file())
+    assert copied == ["analytics/dbt_project.yml", "analytics/models/m.sql", "dag.py"]
+
+
+def test_discovery_skips_a_marked_output_folder(tmp_path: Path) -> None:
+    _write_files(tmp_path, {"dag.py": _DBT_AND_SSH_DAG, "out/.work/agentic/source/dag.py": _DBT_AND_SSH_DAG})
+    mark_output_folder(tmp_path / "out")
+
+    assert [path.relative_to(tmp_path).as_posix() for path in discover_dags(tmp_path)] == ["dag.py"]

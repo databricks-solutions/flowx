@@ -13,6 +13,8 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from flowx.sources.airflow.source_tree import source_files
+
 # dbt subcommands a Databricks dbt task can run.
 SUBCOMMANDS = frozenset(
     {
@@ -227,7 +229,7 @@ def locate_project(project_dir: str, source_root: Path | None) -> Path | None:
     name = Path(project_dir).name
     matches = [
         marker.parent
-        for marker in source_root.rglob("dbt_project.yml")
+        for marker in source_files(source_root, "dbt_project.yml")
         if marker.parent.name == name and not ({"dbt_packages", "target"} & set(marker.relative_to(source_root).parts))
     ]
     return matches[0] if len(matches) == 1 else None
