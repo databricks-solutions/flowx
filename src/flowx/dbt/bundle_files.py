@@ -116,6 +116,12 @@ def project_artifacts(project: Path, destination_root: str, *, include_packages:
     return list(unique.values())
 
 
+def project_files(project: Path) -> list[Path]:
+    """Returns the files of a dbt project that dbt reads, relative to the project, as :func:`project_artifacts`
+    selects them."""
+    return [Path(artifact.relative_path).relative_to("project") for artifact in project_artifacts(project, "project")]
+
+
 def environment_variables(project: Path) -> list[str]:
     """Returns the environment variables a dbt project reads with ``env_var()``, in the files dbt reads."""
     names: list[str] = []

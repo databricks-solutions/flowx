@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from flowx.dbt.bundle_files import project_files
 from flowx.ir_serde import pipeline_to_dict
 from flowx.sources.airflow.loader import discover_dags, load_pipelines
 
@@ -644,7 +645,7 @@ def apply_airflow_resolutions(
         raise AgenticContractError("source changed since prepare; re-run prepare")
     if references is not None and not _source_reports_match(
         baseline,
-        _rebuild_airflow_report(live_source, baseline, dbt_mode=manifest["dbt_mode"]),
+        _rebuild_airflow_report(live_source, baseline, dbt_mode=manifest["dbt_mode"], excluded_roots=(output_dir,)),
         baseline_source=prepared_source,
         rebuilt_source=live_source,
         source_kind=manifest["source_kind"],
@@ -1093,11 +1094,21 @@ def _require_airflow_baseline(payload: Any) -> None:
             raise AgenticContractError("Airflow deterministic report is missing source-audit metadata")
 
 
-def _rebuild_airflow_report(source_path: Path, baseline: dict[str, Any], *, dbt_mode: str) -> dict[str, Any]:
+def _rebuild_airflow_report(
+    source_path: Path, baseline: dict[str, Any], *, dbt_mode: str, excluded_roots: tuple[Path, ...] = ()
+) -> dict[str, Any]:
+    """Rebuilds the deterministic report from *source_path*, ignoring DAG files under *excluded_roots*, such as
+    a prepare snapshot inside an output folder nested in the source."""
     expected = _pipeline_list(baseline)
     expected_names = [pipeline["name"] for pipeline in expected]
     excluded = {pipeline["name"] for pipeline in expected if pipeline.get("migration_status") == "excluded"}
-    loaded = load_pipelines(source_path, dbt_mode=dbt_mode, exclude_dags=excluded)
+    root = (source_path.parent if source_path.is_file() else source_path).resolve()
+    skipped = [path.resolve().relative_to(root) for path in excluded_roots if path.resolve().is_relative_to(root)]
+    loaded = [
+        pipeline
+        for pipeline in load_pipelines(source_path, dbt_mode=dbt_mode, exclude_dags=excluded)
+        if not any(Path(str(pipeline.audit.get("source_file", ""))).is_relative_to(folder) for folder in skipped)
+    ]
     by_name = {pipeline.name: pipeline for pipeline in loaded}
     if any(name not in by_name for name in expected_names):
         raise AirflowSourceReproducibilityError(
@@ -1873,8 +1884,12 @@ def _source_snapshot(
             candidate = root / relative_path
             if candidate.is_symlink() or not candidate.resolve().is_relative_to(root):
                 continue
+            if any(candidate.resolve().is_relative_to(path) for path in excluded):
+                continue
             if candidate.is_dir():
-                yield from walk(candidate)
+                # A recorded folder is a dbt project; only the files dbt reads are copied, never a .env or key.
+                if (candidate / "dbt_project.yml").is_file():
+                    yield from (candidate / path for path in project_files(candidate))
             elif candidate.is_file():
                 yield candidate
 

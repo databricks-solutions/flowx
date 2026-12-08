@@ -371,6 +371,35 @@ def test_prepare_snapshots_only_the_dag_and_what_translation_recorded(tmp_path: 
     assert sorted(path.name for path in snapshot.rglob("*") if path.is_file()) == ["dag.py"]
 
 
+def test_prepare_copies_only_the_dbt_files_of_a_referenced_project(tmp_path: Path) -> None:
+    source = tmp_path / "dags"
+    _write_files(
+        source,
+        {
+            "dag.py": (
+                "from airflow import DAG\n"
+                "from airflow.operators.bash import BashOperator\n"
+                "from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator\n"
+                "with DAG(dag_id='referenced') as dag:\n"
+                "    dbt = BashOperator(task_id='dbt', bash_command='dbt run', cwd='/opt/airflow/dags/analytics')\n"
+                "    pod = KubernetesPodOperator(task_id='pod', image='python:3.12')\n"
+            ),
+            "analytics/dbt_project.yml": "name: analytics\n",
+            "analytics/models/m.sql": "select 1\n",
+            "analytics/.env": "DBT_PASSWORD=secret\n",
+            "analytics/deploy_key.pem": "-----BEGIN KEY-----\n",
+            "analytics/profiles.yml": "analytics: {}\n",
+        },
+    )
+    output = tmp_path / "output"
+
+    _prepare_source(source, output)
+
+    snapshot = output / ".work" / "agentic" / "source"
+    copied = sorted(path.relative_to(snapshot).as_posix() for path in snapshot.rglob("*") if path.is_file())
+    assert copied == ["analytics/dbt_project.yml", "analytics/models/m.sql", "dag.py"]
+
+
 def test_prepare_hashes_oversized_files_in_a_referenced_project_without_copying_them(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -442,10 +471,26 @@ def test_prepare_excludes_output_directory_nested_under_source(tmp_path: Path) -
     )
     output = source / "flowx_output"
 
-    _prepare_source(source, output)
+    gaps = _prepare_source(source, output)
 
     manifest = json.loads((output / ".work" / "agentic" / "manifest.json").read_text(encoding="utf-8"))
     assert [item["path"] for item in manifest["source_files"]] == ["dag.py"]
+    assert _stage(output, _candidate(gaps[0])) == 0
+    assert (
+        adapter_main(
+            [
+                "resolve-agentic",
+                "apply",
+                "--source",
+                "airflow",
+                "--output-dir",
+                str(output),
+                "--accept-gap",
+                gaps[0]["gap_id"],
+            ]
+        )
+        == 0
+    )
 
 
 def test_prepare_normalizes_missing_script_search_paths(tmp_path: Path) -> None:
