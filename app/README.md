@@ -211,8 +211,6 @@ A Databricks App can't read the user's workspace / UC Volume files directly (onl
 - **Output — small bundles:** without an output path, `package`/`migrate` return the DAB inline as
   `bundle = {"files": {relpath: text, …}, "truncated": [...]}` (capped ~2 MB) for the caller to persist.
 
-Unreviewed Airflow reports with unresolved linked placeholders are rejected by `package` unless the caller explicitly passes `allow_unresolved_gaps=true`; a successful acknowledged package returns `packaged_with_unresolved_gaps`. Fingerprint-reviewed reports continue through persisted-evidence validation and report `completed_with_reviewed_gaps` when reviewed placeholders remain.
-
 See [How a migration ends](../skills/flowx-resolve-airflow-gaps/SKILL.md#how-a-migration-ends) for when packaging needs `allow_unresolved_gaps` and what each completion status means.
 
 ## Known constraints / follow-ups

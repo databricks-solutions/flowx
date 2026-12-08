@@ -261,8 +261,6 @@ def materialize_airflow_definitions(definitions: dict[str, str]) -> str:
             raise ValueError(f"airflow_definitions path must be normalized: {relative_path!r}")
         if validated_path.suffix != ".py":
             raise ValueError(f"airflow_definitions path must end in .py: {relative_path!r}")
-        if validated_path in validated_paths:
-            raise ValueError(f"duplicate path in airflow_definitions: {relative_path!r}")
         conflict = next(
             (
                 existing

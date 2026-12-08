@@ -758,6 +758,17 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
                         "and source-semantic gaps remain linked failing placeholders unless they are migrated manually "
                         "or gain deterministic or GraphPatch support."
                     )
+                elif prepared_gaps:
+                    next_action = (
+                        "No gap is eligible for leaf replacement. The structural gaps prepare listed can still be "
+                        "reviewed: stage a deferred candidate for each with resolve_agentic and apply it, accepted or "
+                        "declined, while resupplying the same airflow_volume_path, airflow_workspace_path, "
+                        "airflow_definitions, or airflow_source_path used for prepare. Then call migrate again with "
+                        "resume_agentic=true; the gaps stay linked failing placeholders until they are migrated "
+                        "manually or gain deterministic or GraphPatch support. To package without review instead, "
+                        f"call package separately with report_path={report_path!r} and output_dir={output_dir!r}, "
+                        "allow_unresolved_gaps=true."
+                    )
                 else:
                     next_action = (
                         "No gap is eligible for the v1 leaf-resolution contract, so migrate cannot create a reviewed "
@@ -990,12 +1001,15 @@ def build_server() -> FastMCP:
           written. A successful package that retains reviewed placeholders returns
           ``status="completed_with_reviewed_gaps"`` rather than claiming the migration is semantically complete.
           Apply, resume and package report ``accepted_count``, ``reviewed_count``, ``unreviewed_count``
-          (reviewable gaps not yet accepted or declined) and ``unreviewable_count`` (structural or
-          source-level placeholders). Resume or package needs ``allow_unresolved_gaps=true`` while
-          ``unreviewed_count`` is above zero, including after a reset.
-        - When no gap is eligible for leaf resolution, no agentic report exists to resume. To retain
-          those linked failing placeholders intentionally, call ``package`` separately with the
-          deterministic ``report_path`` returned by ``migrate`` and ``allow_unresolved_gaps=true``.
+          (gaps prepare listed, structural ones included, not yet accepted or declined) and
+          ``unreviewable_count`` (placeholders prepare listed no gap for, such as a DAG-level callback).
+          Resume or package needs ``allow_unresolved_gaps=true`` while ``unreviewed_count`` is above zero,
+          including after a reset.
+        - When no gap is eligible for leaf resolution, structural gaps prepare listed can still be closed
+          with a deferred candidate or a decline and resumed. When prepare listed no gap at all, no agentic
+          report exists to resume. To retain linked failing placeholders without review, call ``package``
+          separately with the deterministic ``report_path`` returned by ``migrate`` and
+          ``allow_unresolved_gaps=true``.
           A successful acknowledged package returns ``status="packaged_with_unresolved_gaps"``;
           otherwise migrate the gaps manually or add deterministic or GraphPatch support.
 

@@ -470,6 +470,8 @@ def test_airflow_migrate_reports_graph_structural_gaps_as_unsupported(monkeypatc
     assert result["eligible_gaps"] == []
     assert result["structural_gaps"][0]["gap_id"] == "gap-1"
     assert result["structural_gaps"][0]["required_capability"] == "graph_patch"
+    assert "stage a deferred candidate" in result["next_action"]
+    assert "resume_agentic=true" in result["next_action"]
     assert not any(argv[0] == "package" for argv in calls)
 
 

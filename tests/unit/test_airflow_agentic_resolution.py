@@ -1866,6 +1866,69 @@ def test_package_refuses_a_review_that_left_a_gap_unreviewed(tmp_path: Path, cap
     assert (counts["accepted_count"], counts["reviewed_count"], counts["unreviewed_count"]) == (1, 1, 1)
 
 
+def _review_first_gap_and_package(tmp_path: Path, dag: str, *, status: str) -> dict:
+    source = tmp_path / "dags"
+    _write_files(source, {"dag.py": dag})
+    output = tmp_path / "output"
+    gaps = _prepare_source(source, output)
+    assert _stage(output, _candidate(gaps[0], status=status)) == 0
+    assert _apply_first(output, gaps) == 0
+    report = output / ".work" / "translation_report.agentic.json"
+    assert package_main(["--report", str(report), "--output-dir", str(output), "--keep-intermediates"]) == 0
+    return json.loads((output / "metadata" / "agentic" / "review_counts.json").read_text(encoding="utf-8"))
+
+
+def test_a_structural_gap_is_unreviewed_until_a_deferred_candidate_is_accepted(tmp_path: Path) -> None:
+    dag = (
+        "from airflow import DAG\n"
+        "from airflow.operators.python import BranchPythonOperator\n"
+        "def choose():\n"
+        "    return 'next'\n"
+        "with DAG(dag_id='structural') as dag:\n"
+        "    choose_path = BranchPythonOperator(task_id='choose_path', python_callable=choose)\n"
+    )
+
+    counts = _review_first_gap_and_package(tmp_path, dag, status="deferred")
+
+    assert (counts["reviewed_count"], counts["unreviewed_count"], counts["unreviewable_count"]) == (1, 0, 0)
+
+
+def test_a_placeholder_with_no_gap_to_review_is_unreviewable(tmp_path: Path) -> None:
+    dag = (
+        "from airflow import DAG\n"
+        "from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator\n"
+        "def notify(context):\n"
+        "    pass\n"
+        "with DAG(dag_id='callback', on_failure_callback=notify) as dag:\n"
+        "    pod = KubernetesPodOperator(task_id='pod', image='python:3.12')\n"
+    )
+
+    counts = _review_first_gap_and_package(tmp_path, dag, status="resolved")
+
+    assert (counts["reviewed_count"], counts["unreviewed_count"], counts["unreviewable_count"]) == (1, 0, 1)
+
+
+def test_apply_asks_for_a_new_prepare_when_the_workspace_copied_the_whole_folder(tmp_path: Path, capsys) -> None:
+    _, output, gaps = _prepare_dag_folder(tmp_path)
+    assert _stage(output, _candidate(gaps[0])) == 0
+    manifest_path = output / ".work" / "agentic" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest.pop("referenced_snapshot")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert _apply_first(output, gaps) == 1
+    assert "re-run prepare" in capsys.readouterr().err
+
+
+def test_snapshot_paths_stay_inside_the_source_when_a_reference_climbs_out_and_back(tmp_path: Path) -> None:
+    source = tmp_path / "dags"
+    _write_files(source, {"dag.py": "x = 1\n", "dbt_proj/dbt_project.yml": "name: proj\n"})
+
+    files, _ = agentic_contract._source_snapshot(source, references={Path("../dags/dbt_proj")})
+
+    assert [relative for relative, _ in files] == ["dbt_proj/dbt_project.yml"]
+
+
 def test_package_replays_review_complete_evidence_before_bundle_writes(tmp_path: Path, capsys) -> None:
     _, output, gaps = _prepare(tmp_path)
     assert _stage(output, _candidate(gaps[0])) == 0

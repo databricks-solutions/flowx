@@ -3160,12 +3160,16 @@ def _report_reconciliation_failures(
             if isinstance(finding, dict) and finding.get("severity") == "gap"
         ]
         if not reviewed_airflow_report:
-            from flowx.agentic import airflow_pipeline_gap_count
+            from flowx.agentic import airflow_pipeline_gap_count, airflow_placeholder_count
 
-            counts.update(accepted_count=0, reviewed_count=0, unreviewable_count=0)
-            counts["unreviewed_count"] = counts.get("unreviewed_count", 0) + airflow_pipeline_gap_count(pipeline)
-        # A reviewed report packages once every reviewable gap is accepted or declined; the gaps review cannot
-        # reach stay placeholders, as reported in unreviewable_count.
+            gap_count = airflow_pipeline_gap_count(pipeline)
+            counts.update(accepted_count=0, reviewed_count=0)
+            counts["unreviewed_count"] = counts.get("unreviewed_count", 0) + gap_count
+            counts["unreviewable_count"] = counts.get("unreviewable_count", 0) + max(
+                airflow_placeholder_count(pipeline) - gap_count, 0
+            )
+        # A reviewed report packages once every gap in gaps.json is accepted or declined; the placeholders review
+        # cannot reach stay, as reported in unreviewable_count.
         if gap_findings and not allow_unresolved_gaps and (not reviewed_airflow_report or counts["unreviewed_count"]):
             failures.append(
                 f"{label}: unresolved Airflow gaps need every reviewable gap accepted or declined, or "

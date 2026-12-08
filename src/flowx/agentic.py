@@ -76,16 +76,6 @@ _MAX_GENERATED_FILE_BYTES = 1024 * 1024
 _MAX_SOURCE_SNAPSHOT_FILES = 10_000
 _MAX_SOURCE_SNAPSHOT_BYTES = 100 * 1024 * 1024
 _MAX_SOURCE_SNAPSHOT_FILE_BYTES = 10 * 1024 * 1024
-_IGNORED_SOURCE_DIRECTORIES = {
-    ".git",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".venv",
-    "__pycache__",
-    "node_modules",
-    "venv",
-}
 _COMMON_TASK_FIELDS = (
     "name",
     "task_key",
@@ -145,6 +135,15 @@ def airflow_pipeline_gap_count(pipeline: dict[str, Any]) -> int:
         for finding in pipeline.get("not_translatable") or []
         if isinstance(finding, dict) and finding.get("severity") == "gap"
     )
+
+
+def airflow_placeholder_count(pipeline: dict[str, Any]) -> int:
+    """Counts the placeholder tasks, nested ones included, of one included Airflow pipeline."""
+    if (pipeline.get("tags") or {}).get("source") != "airflow":
+        return 0
+    if pipeline.get("migration_status", "included") == "excluded":
+        return 0
+    return sum(1 for _, task in _walk_tasks(pipeline.get("tasks") or []) if task.get("type") == "PlaceholderActivity")
 
 
 def airflow_agentic_gap_total(report: dict[str, Any], *, minimum: int = 0) -> int:
@@ -312,10 +311,6 @@ class AgenticContractError(ValueError):
 
 class AirflowSourceReproducibilityError(AgenticContractError):
     """Raised when a source snapshot cannot reproduce its deterministic Airflow report."""
-
-
-class _SourceSnapshotLimit(AirflowSourceReproducibilityError):
-    """The selected source files exceed a snapshot resource limit."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -634,7 +629,12 @@ def apply_airflow_resolutions(
     if not live_source.exists():
         raise AgenticContractError(f"Airflow source path does not exist: {live_source}")
     manifest_source_hashes = _manifest_source_hashes(manifest)
-    references = _snapshot_selection(baseline, live_source) if manifest.get("referenced_snapshot") else None
+    if not manifest.get("referenced_snapshot"):
+        raise AgenticContractError(
+            "This agentic workspace was prepared by an earlier flowx version that copied the whole source folder; "
+            "re-run prepare"
+        )
+    references = _snapshot_selection(baseline, live_source)
     current_source_files, current_omitted_source_files = _source_snapshot(
         live_source,
         excluded_roots=(output_dir,),
@@ -646,9 +646,9 @@ def apply_airflow_resolutions(
         or current_omitted_source_files != _manifest_omitted_source_files(manifest)
     ):
         raise AgenticContractError("source changed since prepare; re-run prepare")
-    if references is not None and not _source_reports_match(
+    if not _source_reports_match(
         baseline,
-        _rebuild_airflow_report(live_source, baseline, dbt_mode=manifest["dbt_mode"], excluded_roots=(output_dir,)),
+        _rebuild_airflow_report(live_source, baseline, dbt_mode=manifest["dbt_mode"]),
         baseline_source=prepared_source,
         rebuilt_source=live_source,
         source_kind=manifest["source_kind"],
@@ -890,17 +890,20 @@ def validated_airflow_review_counts(report: dict[str, Any], *, evidence_dir: Pat
 def _review_counts(
     baseline: dict[str, Any], gaps: list[dict[str, Any]], *, reviewed_count: int, accepted_count: int
 ) -> dict[str, int]:
-    """Returns review progress over the prepared leaf gaps, and the placeholders review cannot reach.
+    """Returns review progress over the prepared gaps, and the placeholders review cannot reach.
 
-    ``unreviewed_count`` is the leaf gaps not yet accepted or declined, so it reaches zero once review is done.
-    ``unreviewable_count`` is the other placeholders, such as structural or source-level gaps, which stay
-    placeholders whatever the review decides.
+    ``unreviewed_count`` is the gaps in ``gaps.json`` not yet accepted or declined, so it reaches zero once review
+    is done. That includes structural operators such as ``BranchPythonOperator``, which review closes with a
+    deferred candidate or a decline. ``unreviewable_count`` is the placeholders with no gap in ``gaps.json``,
+    such as one for a DAG-level callback, which stay placeholders whatever the review decides.
     """
     return {
         "accepted_count": accepted_count,
         "reviewed_count": reviewed_count,
         "unreviewed_count": len(gaps) - reviewed_count,
-        "unreviewable_count": airflow_agentic_gap_total(baseline, minimum=len(gaps)) - len(gaps),
+        "unreviewable_count": max(
+            sum(airflow_placeholder_count(pipeline) for pipeline in _pipeline_list(baseline)) - len(gaps), 0
+        ),
     }
 
 
@@ -1097,21 +1100,16 @@ def _require_airflow_baseline(payload: Any) -> None:
             raise AgenticContractError("Airflow deterministic report is missing source-audit metadata")
 
 
-def _rebuild_airflow_report(
-    source_path: Path, baseline: dict[str, Any], *, dbt_mode: str, excluded_roots: tuple[Path, ...] = ()
-) -> dict[str, Any]:
-    """Rebuilds the deterministic report from *source_path*, ignoring DAG files under *excluded_roots*, such as
-    a prepare snapshot inside an output folder nested in the source."""
+def _rebuild_airflow_report(source_path: Path, baseline: dict[str, Any], *, dbt_mode: str) -> dict[str, Any]:
+    """Rebuilds the deterministic report from *source_path*.
+
+    DAG discovery skips folders marked as flowx output, so a prepare snapshot inside an output folder nested in
+    the source is never loaded.
+    """
     expected = _pipeline_list(baseline)
     expected_names = [pipeline["name"] for pipeline in expected]
     excluded = {pipeline["name"] for pipeline in expected if pipeline.get("migration_status") == "excluded"}
-    root = (source_path.parent if source_path.is_file() else source_path).resolve()
-    skipped = [path.resolve().relative_to(root) for path in excluded_roots if path.resolve().is_relative_to(root)]
-    loaded = [
-        pipeline
-        for pipeline in load_pipelines(source_path, dbt_mode=dbt_mode, exclude_dags=excluded)
-        if not any(Path(str(pipeline.audit.get("source_file", ""))).is_relative_to(folder) for folder in skipped)
-    ]
+    loaded = load_pipelines(source_path, dbt_mode=dbt_mode, exclude_dags=excluded)
     by_name = {pipeline.name: pipeline for pipeline in loaded}
     if any(name not in by_name for name in expected_names):
         raise AirflowSourceReproducibilityError(
@@ -1852,10 +1850,11 @@ def _snapshot_selection(baseline: dict[str, Any], source_path: Path) -> set[Path
 def _source_snapshot(
     source_path: Path,
     *,
+    references: set[Path],
     excluded_roots: tuple[Path, ...] = (),
-    references: set[Path] | None = None,
 ) -> tuple[list[tuple[str, Path]], list[dict[str, Any]]]:
-    """Returns bounded source files plus hashed oversized files omitted from the copied snapshot."""
+    """Returns the *references* (see :func:`_snapshot_selection`) a snapshot copies, plus hashed oversized files
+    it omits."""
     files: list[tuple[str, Path]] = []
     omitted_files: list[dict[str, Any]] = []
     total_bytes = 0
@@ -1865,25 +1864,8 @@ def _source_snapshot(
         path.resolve() for path in excluded_roots if path.resolve() != root and path.resolve().is_relative_to(root)
     }
 
-    def walk(top: Path) -> Iterator[Path]:
-        for directory, directory_names, file_names in top.walk():
-            retained_directories: list[str] = []
-            for name in sorted(directory_names):
-                candidate = directory / name
-                if name in _IGNORED_SOURCE_DIRECTORIES:
-                    continue
-                if candidate.is_symlink():
-                    continue
-                if (candidate / "pyvenv.cfg").is_file() or (candidate / "conda-meta").is_dir():
-                    continue
-                if candidate.resolve() in excluded:
-                    continue
-                retained_directories.append(name)
-            directory_names[:] = retained_directories
-            yield from (directory / name for name in sorted(file_names))
-
     def selected_files() -> Iterator[Path]:
-        for relative_path in sorted(references or ()):
+        for relative_path in sorted(references):
             candidate = root / relative_path
             if candidate.is_symlink() or not candidate.resolve().is_relative_to(root):
                 continue
@@ -1901,16 +1883,12 @@ def _source_snapshot(
                 yield candidate
 
     seen: set[Path] = set()
-    for candidate in walk(root) if references is None else selected_files():
-        if candidate in seen:
+    for candidate in selected_files():
+        if candidate.is_symlink() or not candidate.is_file() or candidate.resolve() in seen:
             continue
-        seen.add(candidate)
-        if candidate.is_symlink():
-            continue
-        if not candidate.is_file():
-            continue
+        seen.add(candidate.resolve())
         size_bytes = candidate.stat().st_size
-        relative = candidate.relative_to(root).as_posix()
+        relative = candidate.resolve().relative_to(root).as_posix()
         if (
             size_bytes > _MAX_SOURCE_SNAPSHOT_FILE_BYTES
             and candidate.resolve() != source_file
@@ -1927,12 +1905,12 @@ def _source_snapshot(
         total_bytes += size_bytes
         files.append((relative, candidate))
         if len(files) > _MAX_SOURCE_SNAPSHOT_FILES:
-            raise _SourceSnapshotLimit(
+            raise AirflowSourceReproducibilityError(
                 f"Airflow source snapshot exceeds {_MAX_SOURCE_SNAPSHOT_FILES} files; "
                 "narrow the DAG folder or move unrelated Python packages outside it"
             )
         if total_bytes > _MAX_SOURCE_SNAPSHOT_BYTES:
-            raise _SourceSnapshotLimit(
+            raise AirflowSourceReproducibilityError(
                 f"Airflow source snapshot exceeds {_MAX_SOURCE_SNAPSHOT_BYTES} bytes; "
                 "narrow the DAG folder or move bulk data outside referenced projects"
             )

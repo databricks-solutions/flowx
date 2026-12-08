@@ -93,13 +93,13 @@ Package replays the kept baseline and accepted candidates before writing bundle 
 
 Package and resume report `accepted_count` and `reviewed_count`, plus:
 
-- `unreviewed_count`: reviewable gaps not yet accepted or declined.
-- `unreviewable_count`: structural or source-level placeholders that a leaf candidate cannot replace.
+- `unreviewed_count`: gaps in `gaps.json` not yet accepted or declined. That includes structural operators such as `BranchPythonOperator`, which no leaf candidate replaces but which review closes with a deferred candidate or a decline.
+- `unreviewable_count`: placeholders with no gap in `gaps.json`, such as one for a DAG-level callback, which review cannot reach.
 
 Through MCP, the status is one of:
 
 - `completed`: no gap is left.
-- `completed_with_reviewed_gaps`: a reviewed report in which every reviewable gap was accepted or declined, with placeholders left, such as declined or structural gaps. It packages without a flag.
+- `completed_with_reviewed_gaps`: a reviewed report in which every gap in `gaps.json` was accepted or declined, with placeholders left, such as declined, deferred, or unreviewable ones. It packages without a flag.
 - `packaged_with_unresolved_gaps`: gaps were left unreviewed, which packaging accepts only with explicit acknowledgment: `allow_unresolved_gaps=true` through MCP, or `--allow-unresolved-gaps` on the CLI. This covers a partial review, a reset, and packaging the deterministic report without review.
 
 Prepare copies only what the deterministic report needs into its snapshot: the DAG files, the scripts, templates, and modules that translation recorded, the package `__init__.py` files of recorded modules, and, from a recorded dbt project, only the files dbt reads. Other files, such as `.env` files or keys next to the DAGs or inside a dbt project, are never copied. It compares the new copy with the source root recorded at conversion, so a different hosted temporary folder does not invalidate the report. If the snapshot still exceeds its limits, migrate reports why and lists the gaps that look leaf-resolvable under `potential_leaf_gaps`: do not stage a candidate until prepare returns a fingerprint-bound envelope.
