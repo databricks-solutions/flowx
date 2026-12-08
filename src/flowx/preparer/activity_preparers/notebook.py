@@ -185,7 +185,9 @@ def prepare(
                 task["job_cluster_key"] = "default_cluster"
             if activity.libraries:
                 task["libraries"] = activity.libraries
-            notebooks = [DabNotebook(relative_path=notebook_relative_path, content=downloaded)]
+            notebooks = [
+                DabNotebook(relative_path=notebook_relative_path, content=downloaded, source_path=resolved_path)
+            ]
             return PreparedActivity(
                 task=task,
                 notebooks=notebooks,
@@ -220,7 +222,13 @@ def prepare(
     if activity.libraries:
         task["libraries"] = activity.libraries
 
-    notebooks = [DabNotebook(relative_path=notebook_relative_path, content=content)]
+    notebooks = [
+        DabNotebook(
+            relative_path=notebook_relative_path,
+            content=content,
+            source_path=None if activity.generated_source else resolved_path,
+        )
+    ]
     setup_tasks = _unresolved_library_setup_tasks(activity)
     return PreparedActivity(
         task=task,

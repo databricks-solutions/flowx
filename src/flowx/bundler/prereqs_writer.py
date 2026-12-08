@@ -151,10 +151,13 @@ class Prereqs:
     # ``{job, name}``; the operator must override these at run/deploy time or the run gets "".
     synthetic_default_parameters: list[dict[str, str]] = field(default_factory=list)
 
+    task_value_warnings: list[dict[str, str]] = field(default_factory=list)
+
     def is_empty(self) -> bool:
         """Return ``True`` when nothing needs to happen before ``bundle run``."""
         return (
-            not self.secrets
+            not self.task_value_warnings
+            and not self.secrets
             and not self.missing_notebooks
             and not self.cross_bundle_refs
             and not self.empty_parameters
@@ -369,6 +372,79 @@ def collect_network_endpoints(notebooks: list[DabNotebook]) -> list[NetworkEndpo
     return endpoints
 
 
+def _string_fields(value: Any, path: str = ""):
+    """Yields strings with their field paths, leaving nested task bodies to their own scan."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for name, child in value.items():
+            if name != "for_each_task":
+                yield from _string_fields(child, f"{path}.{name}" if path else name)
+            elif isinstance(child, dict):
+                yield from _string_fields(
+                    {name: value for name, value in child.items() if name != "task"},
+                    f"{path}.for_each_task".lstrip("."),
+                )
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from _string_fields(child, f"{path}[{index}]")
+
+
+def _task_value_producer(
+    producer: dict[str, Any], notebook_by_path: dict[str, DabNotebook], key: str
+) -> tuple[str, str] | None:
+    """Returns a producer's source path and required manual action when needed."""
+    for task_type in ("notebook_task", "spark_python_task", "spark_jar_task", "run_job_task", "sql_task"):
+        if task_type not in producer:
+            continue
+        configuration = producer[task_type]
+        path = configuration.get(
+            "notebook_path", configuration.get("python_file", configuration.get("file", {}).get("path", ""))
+        )
+        notebook = notebook_by_path.get(path)
+        if task_type == "notebook_task" and notebook is not None and notebook.source_path is None:
+            return None
+        if notebook is not None and notebook.source_path:
+            path = f"{notebook.source_path} (bundled as {path})"
+        if task_type == "spark_jar_task":
+            path = ", ".join(library["jar"] for library in producer.get("libraries", []) if "jar" in library)
+        if task_type == "run_job_task":
+            action = "Not supported; redesign needed. A parent job cannot read a child job's task values."
+        elif task_type == "sql_task":
+            action = "Not supported; redesign needed. SQL tasks cannot set task values."
+        elif task_type == "spark_jar_task":
+            action = "Not supported; redesign needed. Publish the result through shared storage and a Python task."
+        else:
+            action = f'Add `dbutils.jobs.taskValues.set(key="{key}", value=...)` to the producer code.'
+        return path, action
+    return None
+
+
+def _collect_task_value_warnings(tasks: list[dict[str, Any]], notebooks: list[DabNotebook]) -> list[dict[str, str]]:
+    """Finds references whose producer needs manual task value publishing."""
+    notebook_by_path = {f"../src/{notebook.relative_path}": notebook for notebook in notebooks}
+    producers = {task["task_key"]: task for task in _walk_tasks(tasks)}
+    warnings = []
+    for consumer in _walk_tasks(tasks):
+        for field_path, value in _string_fields(consumer):
+            for producer_key, key in re.findall(r"\{\{\s*tasks\.([\w-]+)\.values\.([\w-]+)\s*\}\}", value):
+                details = _task_value_producer(producers.get(producer_key, {}), notebook_by_path, key)
+                if details is None:
+                    continue
+                path, action = details
+                warnings.append(
+                    dict(
+                        consumer=consumer["task_key"],
+                        field=field_path,
+                        producer=producer_key,
+                        key=key,
+                        path=path,
+                        action=action,
+                    )
+                )
+    return warnings
+
+
 def build_prereqs(
     *,
     notebooks: list[DabNotebook],
@@ -392,6 +468,7 @@ def build_prereqs(
     skipped_pipelines: list[str] | None = None,
     required_variables: dict[str, str] | None = None,
     synthetic_default_parameters: list[dict[str, str]] | None = None,
+    task_groups: list[list[dict[str, Any]]] | None = None,
 ) -> Prereqs:
     """Assemble a :class:`Prereqs` from the bundle's generated artifacts.
 
@@ -404,6 +481,7 @@ def build_prereqs(
             as ``${var.<name>}``.  The user must supply a numeric job ID for
             each one before running.
         compute_notes: Free-form compute/configuration notes to surface.
+        task_groups: Tasks grouped by job to resolve producer keys within their job.
 
     Returns:
         A :class:`Prereqs` aggregating everything the user must do before
@@ -424,6 +502,11 @@ def build_prereqs(
     for instruction in secret_instructions or []:
         secrets.setdefault(instruction.scope, set()).add(instruction.key)
     return Prereqs(
+        task_value_warnings=[
+            warning
+            for group in (task_groups if task_groups is not None else [tasks])
+            for warning in _collect_task_value_warnings(group, notebooks)
+        ],
         secrets=secrets,
         missing_notebooks=collect_missing_notebooks(notebooks, tasks),
         cross_bundle_refs=cross_bundle,
@@ -483,6 +566,24 @@ def render_setup_md(prereqs: Prereqs, *, bundle_name: str) -> str:
         "Deployment itself is **not** listed — it is the step that comes *after* everything here."
     )
     lines.append("")
+
+    if prereqs.task_value_warnings:
+        lines.extend(
+            [
+                "## Task values from user code — manual action required",
+                "",
+                "flowx does not generate these producers or publish their output keys. "
+                "`dbutils.notebook.exit()` alone is not readable as a task value.",
+                "",
+                "| Consumer task | Field or parameter | Producer task | Key | Notebook or file path | "
+                "Required action |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for warning in prereqs.task_value_warnings:
+            cells = [f"`{warning[name]}`" for name in ("consumer", "field", "producer", "key", "path")]
+            lines.append("| " + " | ".join([*cells, warning["action"]]) + " |")
+        lines.append("")
 
     if prereqs.required_variables:
         lines.append("## Required bundle variables")
