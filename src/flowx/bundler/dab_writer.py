@@ -818,6 +818,7 @@ def write_bundle_group(
     prereqs = build_prereqs(
         notebooks=all_notebooks,
         tasks=all_tasks,
+        task_groups=[wf.tasks for workflow in workflows for wf in (workflow, *workflow.inner_workflows)],
         known_bundle_jobs=known_bundle_jobs,
         cross_bundle_variables=dict(_cross_bundle_variables),
         manual_parameters=manual_parameters,

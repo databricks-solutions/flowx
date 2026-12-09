@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from flowx.bundler.prereqs_writer import build_prereqs, render_setup_md
 from flowx.models.dab import DabNotebook, SecretInstruction
 
@@ -103,3 +105,144 @@ class TestSkippedPipelines:
             skipped_pipelines=["index 0"],
         )
         assert not prereqs.is_empty()
+
+
+@pytest.mark.parametrize(
+    ("task_type", "configuration", "libraries", "expected_path", "expected_action"),
+    [
+        ("notebook_task", {"notebook_path": "/Shared/extract"}, [], "/Shared/extract", 'set(key="count"'),
+        ("spark_python_task", {"python_file": "extract.py"}, [], "extract.py", 'set(key="count"'),
+        (
+            "spark_jar_task",
+            {"main_class_name": "Extract"},
+            [{"jar": "/Volumes/extract.jar"}],
+            "/Volumes/extract.jar",
+            "redesign needed",
+        ),
+        ("run_job_task", {"job_id": 123}, [], "", "A parent job cannot read a child job"),
+        ("sql_task", {"query": {"query_id": "123"}}, [], "", "SQL tasks cannot set task values"),
+        (
+            "sql_task",
+            {"file": {"path": "../src/query.sql"}},
+            [],
+            "../src/query.sql",
+            "SQL tasks cannot set task values",
+        ),
+    ],
+)
+def test_task_value_warning(task_type, configuration, libraries, expected_path, expected_action):
+    """Reports each reference to a producer whose output needs manual wiring."""
+    tasks = [
+        {"task_key": "extract", task_type: configuration, "libraries": libraries},
+        {"task_key": "consume", "condition_task": {"left": "{{tasks.extract.values.count}}"}},
+    ]
+    prereqs = build_prereqs(notebooks=[], tasks=tasks, known_bundle_jobs=set())
+    assert len(prereqs.task_value_warnings) == 1
+    warning = prereqs.task_value_warnings[0]
+    assert warning == dict(
+        consumer="consume",
+        field="condition_task.left",
+        producer="extract",
+        key="count",
+        path=expected_path,
+        action=warning["action"],
+    )
+    markdown = render_setup_md(prereqs, bundle_name="example")
+    assert expected_action in markdown
+    assert "no external prerequisites" not in markdown
+    assert "dbutils.notebook.exit()" in markdown
+
+
+@pytest.mark.parametrize("source_path", [None, "/Shared/extract"])
+def test_generated_and_copied_notebook_task_values(source_path):
+    """Distinguishes generated notebooks from unchanged workspace downloads."""
+    notebook = DabNotebook(relative_path="notebooks/extract.py", source_path=source_path)
+    tasks = [
+        {"task_key": "extract", "notebook_task": {"notebook_path": "../src/notebooks/extract.py"}},
+        {
+            "task_key": "consume",
+            "notebook_task": {
+                "notebook_path": "/Shared/consume",
+                "base_parameters": {"count": "prefix {{tasks.extract.values.count}} suffix"},
+            },
+        },
+    ]
+    prereqs = build_prereqs(notebooks=[notebook], tasks=tasks, known_bundle_jobs=set())
+    assert bool(prereqs.task_value_warnings) == bool(source_path)
+    markdown = render_setup_md(prereqs, bundle_name="example")
+    assert ("## Task values from user code" in markdown) == bool(source_path)
+    if source_path:
+        assert source_path in markdown
+        assert "notebook_task.base_parameters.count" in markdown
+    else:
+        assert "no external prerequisites" in markdown
+
+
+def test_task_values_without_matching_producer():
+    """Leaves missing producer handling to the dangling-reference check."""
+    prereqs = build_prereqs(
+        notebooks=[], tasks=[{"task_key": "consume", "value": "{{tasks.missing.values.key}}"}], known_bundle_jobs=set()
+    )
+    assert "## Task values from user code" not in render_setup_md(prereqs, bundle_name="example")
+
+
+def test_task_value_producers_are_scoped_to_their_jobs():
+    """Does not confuse a generated producer with another job's existing notebook."""
+    first = [
+        {"task_key": "extract", "notebook_task": {"notebook_path": "../src/notebooks/generated.py"}},
+        {"task_key": "consume", "value": "{{tasks.extract.values.count}}"},
+    ]
+    second = [{"task_key": "extract", "notebook_task": {"notebook_path": "/Shared/other"}}]
+    prereqs = build_prereqs(
+        notebooks=[DabNotebook(relative_path="notebooks/generated.py")],
+        tasks=first + second,
+        task_groups=[first, second],
+        known_bundle_jobs=set(),
+    )
+    assert not prereqs.task_value_warnings
+
+
+def test_nested_task_value_fields():
+    """Reports loop inputs and nested task parameters under their respective consumers."""
+    tasks = [
+        {"task_key": "extract", "notebook_task": {"notebook_path": "/Shared/extract"}},
+        {
+            "task_key": "loop",
+            "for_each_task": {
+                "inputs": "{{tasks.extract.values.items}}",
+                "task": {"task_key": "body", "spark_python_task": {"parameters": ["{{tasks.extract.values.count}}"]}},
+            },
+        },
+    ]
+    prereqs = build_prereqs(notebooks=[], tasks=tasks, known_bundle_jobs=set())
+    assert [(warning["consumer"], warning["field"]) for warning in prereqs.task_value_warnings] == [
+        ("loop", "for_each_task.inputs"),
+        ("body", "spark_python_task.parameters[0]"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("task_type", "configuration", "expected_field"),
+    [
+        (
+            "notebook_task",
+            {"base_parameters": {"for_each_task": "{{tasks.extract.values.count}}"}},
+            "notebook_task.base_parameters.for_each_task",
+        ),
+        (
+            "run_job_task",
+            {"job_parameters": {"for_each_task": {"task": "{{tasks.extract.values.count}}"}}},
+            "run_job_task.job_parameters.for_each_task.task",
+        ),
+    ],
+)
+def test_task_value_fields_named_for_each_task(task_type, configuration, expected_field):
+    """Reports task value references in parameters named for_each_task."""
+    tasks = [
+        {"task_key": "extract", "notebook_task": {"notebook_path": "/Shared/extract"}},
+        {"task_key": "consume", task_type: configuration},
+    ]
+    prereqs = build_prereqs(notebooks=[], tasks=tasks, known_bundle_jobs=set())
+    assert [(warning["consumer"], warning["field"]) for warning in prereqs.task_value_warnings] == [
+        ("consume", expected_field),
+    ]

@@ -163,6 +163,7 @@ class TestNotebookPreparer:
         # Notebook downloaded under the workspace basename
         assert len(prepared.notebooks) == 1
         assert prepared.notebooks[0].relative_path == "notebooks/transform.py"
+        assert prepared.notebooks[0].source_path == "/Shared/ETL/transform"
         assert "from /Shared/ETL/transform" in prepared.notebooks[0].content
         # Params preserved
         assert prepared.task["notebook_task"]["base_parameters"] == {"env": "dev"}

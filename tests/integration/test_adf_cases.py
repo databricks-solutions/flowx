@@ -82,6 +82,55 @@ def test_adf_case(case_dir: Path, phase: str, case_results, pytestconfig: pytest
         raise ValueError(f"unknown phase: {phase}")
 
 
+def test_existing_notebook_output_references_need_task_values(tmp_path: Path) -> None:
+    """Packages condition and notebook references to an existing notebook's output."""
+    source = tmp_path / "source"
+    output = tmp_path / "output"
+    pipeline = {
+        "name": "task-value-warning",
+        "properties": {
+            "activities": [
+                {"name": "A", "type": "DatabricksNotebook", "typeProperties": {"notebookPath": "/Shared/etl/extract"}},
+                {
+                    "name": "Check",
+                    "type": "IfCondition",
+                    "dependsOn": [{"activity": "A", "dependencyConditions": ["Succeeded"]}],
+                    "typeProperties": {
+                        "expression": {
+                            "type": "Expression",
+                            "value": "@greater(activity('A').output.runOutput.row_count, 0)",
+                        },
+                        "ifTrueActivities": [],
+                        "ifFalseActivities": [],
+                    },
+                },
+                {
+                    "name": "Read",
+                    "type": "DatabricksNotebook",
+                    "dependsOn": [{"activity": "A", "dependencyConditions": ["Succeeded"]}],
+                    "typeProperties": {
+                        "notebookPath": "/Shared/etl/read",
+                        "baseParameters": {
+                            "result": {"type": "Expression", "value": "@activity('A').output.runOutput.status"}
+                        },
+                    },
+                },
+            ]
+        },
+    }
+    _write_json(source / "pipelines/task-value-warning.json", pipeline)
+    for phase in PHASES:
+        _run(phase, source, output)
+    setup_files = list(output.rglob("SETUP.md"))
+    assert len(setup_files) == 1
+    markdown = setup_files[0].read_text()
+    section = markdown.split("## Task values from user code", 1)[1].split("\n## ", 1)[0]
+    assert "| `Check` | `condition_task.left` | `A` | `row_count` |" in section
+    assert "| `Read` | `notebook_task.base_parameters.result` | `A` | `status` |" in section
+    assert "/Shared/etl/extract" in section
+    assert "no external prerequisites" not in markdown
+
+
 def test_live_export_matches_fixtures() -> None:
     """Show every unexpected GET field across the complete live export at once."""
     source_root = os.getenv("ADF_CASE_SOURCE_DIR")

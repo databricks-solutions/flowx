@@ -20,6 +20,7 @@ class DabNotebook:
         language: Notebook language (``"python"``, ``"sql"``, ``"scala"``, ``"r"``).
         binary_content: Raw bytes for binary files (e.g. JARs).  When set,
             the notebook writer writes these bytes instead of ``content``.
+        source_path: Original path of user code copied or referenced without generation.
         authored: Marks a file an agent authored for an agentic component. The
             bundle writer keeps it below ``src`` whatever its path and writes it
             as given.
@@ -30,6 +31,7 @@ class DabNotebook:
     language: str = "python"
     binary_content: bytes | None = None
     authored: bool = False
+    source_path: str | None = None
 
 
 # ---------------------------------------------------------------------------

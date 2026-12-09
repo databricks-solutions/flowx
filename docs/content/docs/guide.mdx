@@ -90,6 +90,12 @@ The bundle contains:
 3. `src/` folder with code required to run the pipeline
 4. `SETUP.md` file that details any deployment pre-requisites
 
+`SETUP.md` warns about task value references from existing or copied notebooks, Python files,
+JARs, child jobs, and SQL tasks. Each warning identifies the consumer field, producer, output key,
+source path when available, and required action. Existing notebooks and Python code must publish
+referenced keys with `dbutils.jobs.taskValues.set`; `dbutils.notebook.exit()` alone does not publish
+task values. JAR, child-job, and SQL task outputs require a different design.
+
 <Callout type="warn" title="Secret handling">
 Connection strings, credentials, and other protected configuration parameters are emitted as `SecretInstruction` steps that require [Databricks Secrets](https://docs.databricks.com/aws/en/security/secrets/). 
 Run the setup scripts to add any required secret values before deploying and running pipelines in your workspace.
