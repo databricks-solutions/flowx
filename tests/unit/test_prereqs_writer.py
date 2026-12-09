@@ -219,3 +219,30 @@ def test_nested_task_value_fields():
         ("loop", "for_each_task.inputs"),
         ("body", "spark_python_task.parameters[0]"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("task_type", "configuration", "expected_field"),
+    [
+        (
+            "notebook_task",
+            {"base_parameters": {"for_each_task": "{{tasks.extract.values.count}}"}},
+            "notebook_task.base_parameters.for_each_task",
+        ),
+        (
+            "run_job_task",
+            {"job_parameters": {"for_each_task": {"task": "{{tasks.extract.values.count}}"}}},
+            "run_job_task.job_parameters.for_each_task.task",
+        ),
+    ],
+)
+def test_task_value_fields_named_for_each_task(task_type, configuration, expected_field):
+    """Reports task value references in parameters named for_each_task."""
+    tasks = [
+        {"task_key": "extract", "notebook_task": {"notebook_path": "/Shared/extract"}},
+        {"task_key": "consume", task_type: configuration},
+    ]
+    prereqs = build_prereqs(notebooks=[], tasks=tasks, known_bundle_jobs=set())
+    assert [(warning["consumer"], warning["field"]) for warning in prereqs.task_value_warnings] == [
+        ("consume", expected_field),
+    ]

@@ -373,12 +373,12 @@ def collect_network_endpoints(notebooks: list[DabNotebook]) -> list[NetworkEndpo
 
 
 def _string_fields(value: Any, path: str = ""):
-    """Yields strings with their field paths, leaving nested task bodies to their own scan."""
+    """Yields strings with their field paths, leaving the top-level for_each body to its own scan."""
     if isinstance(value, str):
         yield path, value
     elif isinstance(value, dict):
         for name, child in value.items():
-            if name != "for_each_task":
+            if name != "for_each_task" or path:
                 yield from _string_fields(child, f"{path}.{name}" if path else name)
             elif isinstance(child, dict):
                 yield from _string_fields(
