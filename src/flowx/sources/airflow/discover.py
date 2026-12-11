@@ -18,11 +18,12 @@ from typing import Any
 
 from flowx.adapter.predicates import walk_activities
 from flowx.discovery_inventory import build_source_inventory
-from flowx.discovery_lineage import walk_nodes
+from flowx.discovery_reporting import project_inventory_reporting, summarize_inventory_reporting
 from flowx.discovery_serde import write_source_graphs
 from flowx.models.discovery import SourceGraph
 from flowx.models.ir import NotebookActivity, Pipeline, PlaceholderActivity
 from flowx.sources.adf.loader import clear_stale_outputs
+from flowx.sources.airflow.discovery_reporting import pipeline_inventory_metadata
 from flowx.sources.airflow.loader import load_discovery_results
 
 logger = logging.getLogger(__name__)
@@ -58,110 +59,29 @@ def build_inventory_dict(
     *source_graphs_sha256* is the ``document_sha256`` of the ``source_graphs.json`` the graphs were written to,
     recorded so later phases can tell which saved graphs the inventory describes.
     """
-    if graphs is not None and len(graphs) != len(pipelines):
-        raise ValueError("Airflow inventory requires exactly one source graph per pipeline")
-    base: dict[str, Any] = (
-        build_source_inventory(
+    if graphs is not None:
+        if [graph.name for graph in graphs] != [pipeline.name for pipeline in pipelines]:
+            raise ValueError("Airflow inventory requires exactly one matching source graph per pipeline")
+        return build_source_inventory(
             graphs, source="airflow", source_dir=source_dir, source_graphs_sha256=source_graphs_sha256
         )
-        if graphs is not None
-        else {"source": "airflow", "source_dir": source_dir, "pipelines": [], "summary": {}}
-    )
-    base_entries = list(base["pipelines"])
     pipeline_entries: list[dict[str, Any]] = []
-    audited = deterministic = agentic = failed = excluded = unsupported = 0
     for pipeline in pipelines:
-        base_entry = base_entries[len(pipeline_entries)] if len(base_entries) > len(pipeline_entries) else None
-        items = list(base_entry["activities"]) if base_entry is not None else _classify(pipeline)
-        if graphs is not None and base_entry is not None:
-            graph_nodes = [
-                node
-                for node in walk_nodes(graphs[len(pipeline_entries)].tasks)
-                if node.properties.get("inventory_visible", True)
-            ]
-            for item, node in zip(items, graph_nodes, strict=True):
-                item["task_key"] = node.task_key
-        pipeline_audited = int(pipeline.audit.get("audited_activity_count", len(items)))
-        pipeline_deterministic = int(
-            pipeline.audit.get("deterministic_count", sum(1 for item in items if item["strategy"] == "deterministic"))
-        )
-        pipeline_agentic = int(
-            pipeline.audit.get("agentic_count", sum(1 for item in items if item["strategy"] == "agentic"))
-        )
-        pipeline_failed = int(pipeline.audit.get("failed_count", 0))
-        pipeline_excluded = int(pipeline.audit.get("excluded_count", 0))
-        pipeline_unsupported = sum(1 for item in items if item["strategy"] == "unsupported")
-        coverage = (
-            round(100.0 * (pipeline_deterministic + pipeline_agentic) / pipeline_audited, 1)
-            if pipeline_audited
-            else 0.0
-        )
-        deterministic_coverage = (
-            round(100.0 * pipeline_deterministic / pipeline_audited, 1) if pipeline_audited else 0.0
-        )
-        audited += pipeline_audited
-        deterministic += pipeline_deterministic
-        agentic += pipeline_agentic
-        failed += pipeline_failed
-        excluded += pipeline_excluded
-        unsupported += pipeline_unsupported
-        entry = dict(base_entry or {})
-        entry.update(
+        items = _classify(pipeline)
+        metadata = pipeline_inventory_metadata(pipeline, (item["strategy"] for item in items))
+        pipeline_entries.append(
             {
                 "name": pipeline.name,
                 "activities": items,
-                "audited_activity_count": pipeline_audited,
-                "deterministic_count": pipeline_deterministic,
-                "agentic_count": pipeline_agentic,
-                "failed_count": pipeline_failed,
-                "excluded_count": pipeline_excluded,
-                "unsupported_count": pipeline_unsupported,
-                "reconciliation_status": pipeline.reconciliation_status or "verified",
-                "migration_status": pipeline.migration_status,
-                "coverage_pct": coverage,
-                "deterministic_coverage_pct": deterministic_coverage,
-                "ready_to_deploy": is_ready_to_deploy(pipeline),
-                "findings": pipeline.not_translatable,
-                "transformations": pipeline.audit.get("transformations", []),
+                **project_inventory_reporting(metadata),
             }
         )
-        pipeline_entries.append(entry)
-    coverage = round(100.0 * (deterministic + agentic) / audited, 1) if audited else 0.0
-    deterministic_coverage = round(100.0 * deterministic / audited, 1) if audited else 0.0
-    reconciliation_status = (
-        "failed"
-        if any(pipeline.reconciliation_status == "failed" for pipeline in pipelines)
-        else "verified_with_gaps"
-        if any(pipeline.reconciliation_status == "verified_with_gaps" for pipeline in pipelines)
-        else "excluded"
-        if pipelines and all(pipeline.migration_status == "excluded" for pipeline in pipelines)
-        else "verified"
-    )
-    base.update(
-        {
-            "pipelines": pipeline_entries,
-            "summary": {
-                "pipeline_count": len(pipelines),
-                "activity_count": audited,
-                "audited_activity_count": audited,
-                "deterministic_count": deterministic,
-                "agentic_count": agentic,
-                "unsupported_count": unsupported,
-                "failed_count": failed,
-                "excluded_count": excluded,
-                "coverage_pct": coverage,
-                "deterministic_coverage_pct": deterministic_coverage,
-                "ready_to_deploy_count": sum(1 for pipeline in pipelines if is_ready_to_deploy(pipeline)),
-                "reconciliation_status": reconciliation_status,
-            },
-        }
-    )
-    return base
-
-
-def is_ready_to_deploy(pipeline: Pipeline) -> bool:
-    """Returns whether a DAG converted fully: verified, with no gap, placeholder, or failure left."""
-    return pipeline.migration_status != "excluded" and pipeline.reconciliation_status in (None, "verified")
+    return {
+        "source": "airflow",
+        "source_dir": source_dir,
+        "pipelines": pipeline_entries,
+        "summary": {"pipeline_count": len(pipelines), **summarize_inventory_reporting(pipeline_entries)},
+    }
 
 
 # Disclosures that change how the job behaves, printed after the summary so they are read, not just stored.

@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import ast
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from flowx.discovery_inventory import build_source_inventory
 from flowx.discovery_lineage import walk_nodes
 from flowx.discovery_serde import source_graph_from_dict, source_graph_to_dict
 from flowx.models.discovery import CONCEPT_GROUP, CONCEPT_LOOP, ContainerNode, GapNode
+from flowx.models.ir import DbtCommandActivity
+from flowx.sources.airflow import audit as source_audit
 from flowx.sources.airflow.loader import load_airflow_dag_results, load_discovery_results
+from flowx.sources.airflow.loader.visitor import DagVisitor
 
 
 def _load(tmp_path: Path, source: str):
@@ -707,3 +714,119 @@ def test_unsupported_count_matches_the_unsupported_activities(tmp_path: Path) ->
     strategies = [activity["strategy"] for entry in inventory["pipelines"] for activity in entry["activities"]]
     assert inventory["summary"]["unsupported_count"] == strategies.count("unsupported") == 1
     assert inventory["pipelines"][0]["unsupported_count"] == 1
+
+
+@pytest.mark.parametrize("has_static_dag", [False, True])
+def test_dag_generators_remain_visible_in_discovery_graphs(tmp_path: Path, has_static_dag: bool) -> None:
+    source = tmp_path / "generated.py"
+    source.write_text(
+        (
+            "from airflow import DAG\n"
+            "from airflow.operators.bash import BashOperator\n"
+            "with DAG(dag_id='static', schedule=None) as dag:\n"
+            "    task = BashOperator(task_id='run', bash_command='echo ready')\n"
+            if has_static_dag
+            else ""
+        )
+        + "from dagfactory import load_yaml_dags\nload_yaml_dags(globals_dict=globals())\n",
+        encoding="utf-8",
+    )
+
+    results = load_discovery_results(tmp_path)
+
+    expected = ["static", "generated__generated_dags"] if has_static_dag else ["generated"]
+    assert [result.graph.name for result in results] == expected
+    generated = results[-1]
+    assert generated.pipeline.reconciliation_status == "failed"
+    assert generated.graph.properties["inventory_metadata"]["failed_count"] == 1
+    assert generated.graph.tasks[0].native_type == "DagGenerator"
+    assert "load_yaml_dags" in generated.graph.tasks[0].raw["source"]
+    assert source_graph_from_dict(source_graph_to_dict(generated.graph)) == generated.graph
+
+
+def test_discovery_reuses_one_capture_and_audit_per_dag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    counts = {"capture": 0, "audit": 0}
+    initialize = DagVisitor.__init__
+    audit_module = source_audit.audit_module
+
+    def initialize_capture(self: DagVisitor, *args: Any, **kwargs: Any) -> None:
+        counts["capture"] += 1
+        initialize(self, *args, **kwargs)
+
+    def audit_capture(*args: Any, **kwargs: Any) -> Any:
+        counts["audit"] += 1
+        return audit_module(*args, **kwargs)
+
+    monkeypatch.setattr(DagVisitor, "__init__", initialize_capture)
+    monkeypatch.setattr(source_audit, "audit_module", audit_capture)
+
+    _load(
+        tmp_path,
+        "from airflow import DAG\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "with DAG(dag_id='one_capture', schedule=None) as dag:\n"
+        "    task = BashOperator(task_id='run', bash_command='echo ready')\n",
+    )
+
+    assert counts == {"capture": 1, "audit": 1}
+
+
+def test_graph_retains_imported_source_evidence_from_parent_project_folders(tmp_path: Path) -> None:
+    dags = tmp_path / "dags"
+    (dags / "team").mkdir(parents=True)
+    (dags / "shared").mkdir()
+    (dags / "shared" / "custom.py").write_text("class CopyOperator:\n    pass\n", encoding="utf-8")
+    (dags / "team" / "dag.py").write_text(
+        "from airflow import DAG\n"
+        "from shared.custom import CopyOperator\n"
+        "with DAG(dag_id='imports', schedule=None) as dag:\n"
+        "    task = CopyOperator(task_id='copy')\n",
+        encoding="utf-8",
+    )
+
+    [result] = load_discovery_results(dags)
+
+    evidence = result.graph.tasks[0].raw["imported_sources"]
+    assert evidence[0]["content"] == "class CopyOperator:\n    pass"
+    assert evidence == result.pipeline.tasks[0].raw_definition["imported_sources"]
+    assert source_graph_from_dict(source_graph_to_dict(result.graph)) == result.graph
+
+
+def test_graph_records_tasks_that_did_not_inherit_dag_defaults(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        "from airflow import DAG\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "outside = BashOperator(task_id='outside', bash_command='echo outside')\n"
+        "with DAG(dag_id='adopted', schedule=None, default_args={'retries': 5}) as dag:\n"
+        "    inside = BashOperator(task_id='inside', bash_command='echo inside')\n"
+        "    outside >> inside\n",
+    )
+
+    nodes = {node.name: node for node in result.graph.tasks}
+    assert nodes["outside"].raw["dag_defaults_applied"] is False
+    assert nodes["outside"].raw["default_arguments"] == {}
+    assert nodes["inside"].raw["dag_defaults_applied"] is True
+    assert nodes["inside"].raw["default_arguments"]["retries"]["value"] == 5
+    assert isinstance(ast.parse(nodes["outside"].raw["source"]).body[0], ast.Expr)
+
+
+def test_shell_dbt_graph_keeps_builder_argument_dispositions(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    (project / "models").mkdir(parents=True)
+    (project / "dbt_project.yml").write_text("name: project\n", encoding="utf-8")
+    (project / "models" / "model.sql").write_text("select 1\n", encoding="utf-8")
+    result = _load(
+        tmp_path,
+        "from airflow import DAG\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "with DAG(dag_id='native_dbt', schedule=None) as dag:\n"
+        f"    task = BashOperator(task_id='dbt', bash_command='dbt run', cwd={str(project)!r})\n",
+    )
+
+    assert isinstance(result.pipeline.tasks[0], DbtCommandActivity)
+    node = result.graph.tasks[0]
+    assert node.native_type == "BashOperator"
+    assert node.properties["strategy"] == "deterministic"
+    disposition = {item["name"]: item["status"] for item in node.raw["argument_disposition"]}
+    assert disposition["cwd"] == "consumed"

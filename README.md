@@ -246,7 +246,10 @@ to the supported static subset; flowx never imports or executes DAG modules.
 ### Phase 1: Discover
 Parses the source into typed nodes and classifies each activity/operator as deterministic, agentic, or unsupported — ADF JSON from Unity Catalog volumes (or a `/Workspace` Git folder, normalizing ARM template format), or Airflow DAG `.py` modules read statically with `ast`. Airflow discovery also persists the source-faithful shared graph at `metadata/source_graphs.json`, including source identities, dependencies, policies, groups, mappings, gaps, and lineage before target lowering. Airflow inventory includes audited/deterministic/agentic/failed/excluded counts, reconciliation status, stable finding fingerprints, translation-path coverage, and deterministic coverage. Produces `metadata/inventory.json` and a per-pipeline complexity report at `metadata/profile_report.csv`.
 
+Airflow's discovery graph is persisted and content-hashed independently of the translation report. Its inventory, including audited coverage, exclusions, findings, and readiness, is reconstructed from that graph during enrichment; agent-authored insights are stored separately. Discovery alignment preserves the existing Airflow conversion path and reviewed leaf-gap resolver.
+
 ### Phase 2: Convert
+
 Applies deterministic translators (ADF activity registry / Airflow operator mapping), resolves dependencies, and records unresolved gaps. ADF supports its guided agentic translation workflow. Airflow supports a fingerprint-bound, explicitly reviewed leaf-gap workflow whose constrained provider output is replayed against an immutable deterministic baseline before packaging. Produces the shared Pipeline IR consumed unchanged by the package phase.
 
 ### Phase 3: Package

@@ -92,6 +92,7 @@ def load_airflow_dag_results(
         dag_path: Python file containing one or more Airflow DAG declarations.
         dbt_mode: dbt-factory render mode, either ``"static"`` or ``"pydabs"``.
         source_file: Stable source label stored in discovery metadata. Defaults to the file name.
+        source_root: Discovery root that bounds imported project-source lookup.
 
     Returns:
         One paired pipeline and source graph for each DAG declaration in the file.

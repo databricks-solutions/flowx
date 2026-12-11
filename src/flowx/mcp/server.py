@@ -367,9 +367,7 @@ def _cmd_resolve_agentic(p: dict[str, Any]) -> dict[str, Any]:
         cleanup()
 
 
-# What a hosted agent needs to author insights: the cleansed inventory plus the activity details
-# (the raw payloads) that live only in source_graphs.json. ADF discover writes both; Airflow writes no
-# source_graphs.json, so it is sent only when present.
+# Hosted authoring needs source payloads as well as their inventory projection.
 _ENRICH_AUTHORING_FILES = ("inventory.json", "source_graphs.json")
 
 

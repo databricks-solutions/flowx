@@ -5,11 +5,13 @@ from __future__ import annotations
 import ast
 import json
 from collections.abc import Iterable
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
 from flowx.discovery_lineage import INVOKES_WAIT_PROPERTY, INVOKES_WORKFLOW_PROPERTY, walk_nodes, with_graph_lineage
+from flowx.discovery_reporting import INVENTORY_METADATA_PROPERTY
 from flowx.models.discovery import (
     CONCEPT_BRANCH,
     CONCEPT_GAP,
@@ -34,6 +36,7 @@ from flowx.models.ir import Activity, DataAsset, ForEachActivity, Pipeline, Plac
 from flowx.sources.airflow import callable_notebook, templating
 from flowx.sources.airflow import operators as ops
 from flowx.sources.airflow.audit import SourceAudit
+from flowx.sources.airflow.discovery_reporting import pipeline_inventory_metadata
 from flowx.sources.airflow.loader.captures import DagDeclaration, SourceSpan
 from flowx.sources.airflow.loader.graph import allocate_task_keys, expand_group_edges
 from flowx.sources.airflow.loader.policy import job_timeout_seconds
@@ -102,17 +105,32 @@ def sync_graph_translation_metadata(graph: SourceGraph, pipeline: Pipeline) -> N
         pipeline: Final pipeline carrying exclusion and reconciliation changes.
     """
     activities = _activity_index(pipeline.tasks)
+    argument_dispositions = {
+        proof["capture_id"]: proof["arguments"]
+        for proof in pipeline.audit.get("transformations", [])
+        if proof.get("code") == "operator_arguments_classified"
+    }
     for node in walk_nodes(graph.tasks):
         if node.properties.get("structural_only"):
             continue
         if node.task_key in activities:
             node.properties["strategy"] = _strategy_for(node.task_key, activities, pipeline.reconciliation_status)
+        if node.raw is not None and node.source_id in argument_dispositions:
+            node.raw["argument_disposition"] = deepcopy(argument_dispositions[node.source_id])
     graph.properties.update(
         {
             "reconciliation_status": pipeline.reconciliation_status,
             "migration_status": pipeline.migration_status,
             "findings": list(pipeline.not_translatable),
             "transformations": list(pipeline.audit.get("transformations", [])),
+            INVENTORY_METADATA_PROPERTY: pipeline_inventory_metadata(
+                pipeline,
+                (
+                    str(node.properties.get("strategy", "unsupported"))
+                    for node in walk_nodes(graph.tasks)
+                    if node.properties.get("inventory_visible") is not False
+                ),
+            ),
         }
     )
 
@@ -223,6 +241,7 @@ def build_airflow_source_graph(
         },
         raw=declaration_raw,
     )
+    sync_graph_translation_metadata(graph, pipeline)
     return graph
 
 
@@ -268,7 +287,7 @@ def failed_declaration_source_graph(
         properties={"strategy": "unsupported"},
         raw={"source": raw_source, "source_span": _span_dict(declaration.span)},
     )
-    return SourceGraph(
+    graph = SourceGraph(
         name=pipeline.name,
         source=SOURCE_AIRFLOW,
         tasks=[gap],
@@ -285,6 +304,8 @@ def failed_declaration_source_graph(
             "source": raw_source,
         },
     )
+    sync_graph_translation_metadata(graph, pipeline)
+    return graph
 
 
 def failed_generator_source_graph(
@@ -304,16 +325,8 @@ def failed_generator_source_graph(
     """
     line = getattr(node, "lineno", 0)
     column = getattr(node, "col_offset", 0)
-    raw = {
-        "source": ast.get_source_segment(source, node) or ast.unparse(node),
-        "source_span": {
-            "line": line,
-            "column": column,
-            "end_line": getattr(node, "end_lineno", line),
-            "end_column": getattr(node, "end_col_offset", column),
-        },
-    }
-    return SourceGraph(
+    raw = _definition_payload(node, source)
+    graph = SourceGraph(
         name=pipeline.name,
         source=SOURCE_AIRFLOW,
         tasks=[
@@ -328,10 +341,15 @@ def failed_generator_source_graph(
                 raw=raw,
             )
         ],
-        properties={"reconciliation_status": pipeline.reconciliation_status, "findings": list(pipeline.not_translatable)},
+        properties={
+            "reconciliation_status": pipeline.reconciliation_status,
+            "findings": list(pipeline.not_translatable),
+        },
         extensions={"source_file": source_file, "source_path": dag_path.as_posix()},
         raw={"kind": "generator", "source_file": source_file, **raw},
     )
+    sync_graph_translation_metadata(graph, pipeline)
+    return graph
 
 
 def _captured_node(
@@ -432,17 +450,8 @@ def _operator_node(
 ) -> SourceNode:
     """Builds a source node for one classic operator capture."""
     task_id, operator, arguments = visitor.operators[capture_id]
-    raw["arguments"] = {name: _expression_payload(value, source) for name, value in arguments.items()}
-    raw["operator_fqn"] = visitor.task_captures[capture_id].operator_fqn
-    raw["argument_disposition"] = ops.argument_classification(operator, arguments)
-    callable_definition = visitor.resolved_callable_for(capture_id)
-    if callable_definition is not None:
-        raw["callable_definition"] = _definition_payload(
-            callable_definition,
-            source,
-            closure_source=callable_notebook.render_source_closure(callable_definition, source),
-        )
-
+    activity = activities.get(task_key)
+    raw.update(_operator_source_payload(capture_id, visitor, source, activity))
     run_condition = ops.literal_str(arguments.get("trigger_rule"))
     policy = _policy(arguments)
     concept = _operator_concept(operator, capture_id in visitor.mapped)
@@ -469,11 +478,49 @@ def _operator_node(
         }
         return ContainerNode(concept=CONCEPT_LOOP, branches={"body": []}, **common)
 
-    activity = activities.get(task_key)
     if isinstance(activity, PlaceholderActivity) or concept == CONCEPT_GAP:
         reason = activity.comment if isinstance(activity, PlaceholderActivity) else None
         return GapNode(reason=reason or f"Airflow operator {operator!r} has no deterministic mapping.", **common)
     return SourceNode(concept=concept, **common)
+
+
+def _operator_source_payload(
+    capture_id: str, visitor: DagVisitor, source: str, activity: Activity | None
+) -> dict[str, Any]:
+    """Keeps the operator's arguments, construction defaults, and callable evidence."""
+    _, operator, arguments = visitor.operators[capture_id]
+    raw: dict[str, Any] = {
+        "arguments": {name: _expression_payload(value, source) for name, value in arguments.items()},
+        "operator_fqn": visitor.task_captures[capture_id].operator_fqn,
+        "argument_disposition": ops.argument_classification(operator, arguments),
+        "dag_defaults_applied": capture_id not in visitor.adopted_capture_ids,
+        "default_arguments": {
+            name: _expression_payload(value, source) for name, value in visitor.default_args_for(capture_id).items()
+        },
+    }
+    if imported := _imported_task_sources(activity):
+        raw["imported_sources"] = imported
+    callable_definition = visitor.resolved_callable_for(capture_id)
+    if callable_definition is not None:
+        raw["callable_definition"] = _definition_payload(
+            callable_definition,
+            source,
+            closure_source=callable_notebook.render_source_closure(callable_definition, source),
+        )
+    return raw
+
+
+def _imported_task_sources(activity: Activity | None) -> list[dict[str, Any]]:
+    if activity is None:
+        return []
+    return deepcopy(
+        [
+            evidence
+            for task in _activity_index([activity]).values()
+            if isinstance(task, PlaceholderActivity)
+            for evidence in (task.raw_definition or {}).get("imported_sources", [])
+        ]
+    )
 
 
 def _add_operator_control_properties(

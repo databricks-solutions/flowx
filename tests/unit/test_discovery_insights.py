@@ -993,7 +993,7 @@ def test_mcp_enrich_prepare_returns_the_activity_details_beside_the_cleansed_inv
 
 
 def test_mcp_enrich_prepare_without_source_graphs_returns_the_inventory_alone(tmp_path: Path) -> None:
-    """Airflow discover writes no source_graphs.json, so prepare returns the inventory alone, as before."""
+    """An inventory without saved graphs can still be returned for insight authoring."""
     server = pytest.importorskip("flowx.mcp.server")
     _write_inventory(tmp_path, _inventory())
 
