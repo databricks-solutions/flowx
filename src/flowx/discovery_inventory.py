@@ -12,6 +12,11 @@ from __future__ import annotations
 from typing import Any
 
 from flowx.discovery_lineage import distinct_motif_matches, walk_nodes
+from flowx.discovery_reporting import (
+    INVENTORY_METADATA_PROPERTY,
+    project_inventory_reporting,
+    summarize_inventory_reporting,
+)
 from flowx.lineage_serde import lineage_to_dict
 from flowx.models.discovery import SourceGraph, SourceNode
 from flowx.models.lineage import MotifAnnotation
@@ -75,6 +80,11 @@ def build_source_inventory(
     (same ``motif_id`` and same member set) collapse to one (see
     :func:`~flowx.discovery_lineage.distinct_motif_matches`); overlapping-but-distinct matches are all kept.
 
+    A source with independent audit counts stores its complete reporting metadata in
+    ``graph.properties["inventory_metadata"]``. Those counts, findings, exclusions and readiness
+    fields are projected here too, so discovery and enrichment reconstruct the same inventory
+    from the hashed graph without reading source files or trusting edited inventory fields.
+
     Returns:
         A JSON-friendly dict with ``source``, ``source_dir``, ``pipelines`` and
         ``summary`` keys, plus ``source_graphs_sha256`` when given.
@@ -86,12 +96,21 @@ def build_source_inventory(
     foreign = sorted({graph.source for graph in graphs if graph.source != source})
     if foreign:
         raise ValueError(f"inventory for source {source!r} was given graphs from another source: {foreign}")
+    reporting = [
+        project_inventory_reporting(graph.properties[INVENTORY_METADATA_PROPERTY])
+        if INVENTORY_METADATA_PROPERTY in graph.properties
+        else None
+        for graph in graphs
+    ]
+    audited_reporting = [entry for entry in reporting if entry is not None]
+    if audited_reporting and len(audited_reporting) != len(graphs):
+        raise ValueError("inventory_metadata must be present on every graph in an audited inventory")
     pipeline_entries: list[dict[str, Any]] = []
     deterministic = 0
     agentic = 0
     unsupported = 0
 
-    for graph in graphs:
+    for graph, report in zip(graphs, reporting, strict=True):
         flattened = [
             node for node in walk_nodes(graph.tasks) if node.properties.get(INVENTORY_VISIBLE_PROPERTY) is not False
         ]
@@ -117,6 +136,8 @@ def build_source_inventory(
                         [_motif_entry(motif) for motif in graph.lineage.motifs],
                         motif_key=lambda motif_entry: (motif_entry["motif_id"], motif_entry["member_task_keys"]),
                     )
+            if report is not None:
+                entry.update(report)
             pipeline_entries.append(entry)
 
     total = deterministic + agentic + unsupported
@@ -137,6 +158,8 @@ def build_source_inventory(
     }
     if source_graphs_sha256 is not None:
         inventory["source_graphs_sha256"] = source_graphs_sha256
+    if audited_reporting:
+        inventory["summary"].update(summarize_inventory_reporting(audited_reporting))
     return inventory
 
 

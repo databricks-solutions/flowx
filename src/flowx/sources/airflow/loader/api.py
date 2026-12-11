@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
+from flowx.models.discovery import SourceGraph
 from flowx.models.ir import (
     Pipeline,
     PlaceholderActivity,
@@ -13,6 +15,14 @@ from flowx.models.ir import (
 )
 from flowx.skipped_dags import UNNAMED_DAG_FINDINGS
 from flowx.sources.airflow import audit as source_audit
+from flowx.sources.airflow.discovery_mapping import (
+    AirflowDiscoveryResult,
+    build_airflow_source_graph,
+    failed_declaration_source_graph,
+    failed_generator_source_graph,
+    sync_graph_translation_metadata,
+    with_discovered_lineage,
+)
 from flowx.sources.airflow.loader.ast_utils import _expand_top_level_loops
 from flowx.sources.airflow.loader.dag_discovery import (
     _failed_dag_declaration_pipeline,
@@ -24,10 +34,17 @@ from flowx.sources.airflow.loader.dag_discovery import (
 )
 from flowx.sources.airflow.loader.lowering import _load_airflow_module
 from flowx.sources.airflow.loader.reconcile import pause_unfinished_schedule
+from flowx.sources.airflow.loader.visitor import DagVisitor
 from flowx.sources.airflow.source_tree import source_files
 from flowx.utils import to_lowercase_key
 
 _HOST_PATTERN = re.compile(r"https://([A-Za-z0-9._-]*(?:azuredatabricks\.net|databricks\.com|cloud\.databricks\.com))")
+
+
+@dataclass(slots=True, kw_only=True)
+class _LoadedDag:
+    pipeline: Pipeline
+    graph: SourceGraph | None
 
 
 def load_airflow_dag(dag_path: Path, *, dbt_mode: str = "static") -> Pipeline:
@@ -50,45 +67,136 @@ def load_airflow_dags(
     *source_root* is the folder discover was pointed at; project code the DAG imports is read from the
     DAG's folder up to it.
     """
+    return [
+        result.pipeline
+        for result in _load_airflow_dag_results(
+            dag_path,
+            dbt_mode=dbt_mode,
+            source_file=source_file,
+            source_root=source_root,
+            include_graph=False,
+        )
+    ]
+
+
+def load_airflow_dag_results(
+    dag_path: Path,
+    *,
+    dbt_mode: str = "static",
+    source_file: str | None = None,
+    source_root: Path | None = None,
+) -> list[AirflowDiscoveryResult]:
+    """Parses every DAG into current IR and its shared source graph in one capture pass.
+
+    Args:
+        dag_path: Python file containing one or more Airflow DAG declarations.
+        dbt_mode: dbt-factory render mode, either ``"static"`` or ``"pydabs"``.
+        source_file: Stable source label stored in discovery metadata. Defaults to the file name.
+        source_root: Discovery root that bounds imported project-source lookup.
+
+    Returns:
+        One paired pipeline and source graph for each DAG declaration in the file.
+    """
+    results = _load_airflow_dag_results(
+        dag_path,
+        dbt_mode=dbt_mode,
+        source_file=source_file,
+        source_root=source_root,
+        include_graph=True,
+    )
+    discovered = [
+        AirflowDiscoveryResult(pipeline=result.pipeline, graph=result.graph)
+        for result in results
+        if result.graph is not None
+    ]
+    with_discovered_lineage(discovered)
+    return discovered
+
+
+def _load_airflow_dag_results(
+    dag_path: Path,
+    *,
+    dbt_mode: str,
+    source_file: str | None,
+    source_root: Path | None,
+    include_graph: bool,
+) -> list[_LoadedDag]:
     source = Path(dag_path).read_text(encoding="utf-8")
     module = _expand_top_level_loops(ast.parse(source))
     declarations = _top_level_dag_declarations(module)
     generator = dag_generator(module, declarations, include_globals=might_contain_dags(source))
-    pipelines: list[Pipeline] = []
+    results: list[_LoadedDag] = []
+    label = source_file or dag_path.name
     for declaration in declarations:
         if declaration.unsupported_reason is not None:
-            pipelines.append(
-                _failed_dag_declaration_pipeline(
-                    dag_path,
-                    declaration,
-                    source_file=source_file or dag_path.name,
+            pipeline = _failed_dag_declaration_pipeline(dag_path, declaration, source_file=label)
+            graph = (
+                failed_declaration_source_graph(
+                    dag_path=dag_path,
+                    source_file=label,
+                    source=source,
+                    declaration=declaration,
+                    pipeline=pipeline,
                 )
+                if include_graph
+                else None
             )
+            results.append(_LoadedDag(pipeline=pipeline, graph=graph))
             continue
-        pipelines.append(
-            _load_airflow_module(
-                dag_path,
-                source,
-                _module_for_dag(module, declaration, declarations),
-                dbt_mode=dbt_mode,
-                target_dag_variable=declaration.target_dag_variable,
-                other_dag_variables=frozenset(
-                    other.variable for other in declarations if other is not declaration and other.variable
-                ),
-                source_file=source_file or dag_path.name,
-                source_root=source_root,
-            )
+        isolated = _module_for_dag(module, declaration, declarations)
+        other_dag_variables = frozenset(
+            other.variable for other in declarations if other is not declaration and other.variable
         )
+        audit = source_audit.audit_module(
+            isolated, target_dag_variable=declaration.target_dag_variable, other_dag_variables=other_dag_variables
+        )
+        visitor = DagVisitor(
+            isolated, target_dag_variable=declaration.target_dag_variable, other_dag_variables=other_dag_variables
+        )
+        visitor.dag_file = dag_path.absolute()
+        visitor.visit(isolated)
+        pipeline = _load_airflow_module(
+            dag_path,
+            source,
+            isolated,
+            dbt_mode=dbt_mode,
+            target_dag_variable=declaration.target_dag_variable,
+            other_dag_variables=other_dag_variables,
+            source_file=label,
+            source_root=source_root,
+            captured_audit=audit,
+            captured_visitor=visitor,
+        )
+        graph = (
+            build_airflow_source_graph(
+                dag_path=dag_path,
+                source_file=label,
+                source=source,
+                declaration=declaration,
+                visitor=visitor,
+                audit=audit,
+                pipeline=pipeline,
+            )
+            if include_graph
+            else None
+        )
+        results.append(_LoadedDag(pipeline=pipeline, graph=graph))
     if generator is not None:
-        pipelines.append(
-            _failed_dag_generator_pipeline(
-                dag_path,
-                generator,
-                source_file=source_file or dag_path.name,
-                name=f"{Path(dag_path).stem}__generated_dags" if declarations else None,
-            )
+        pipeline = _failed_dag_generator_pipeline(
+            dag_path,
+            generator,
+            source_file=label,
+            name=f"{dag_path.stem}__generated_dags" if declarations else None,
         )
-    return pipelines
+        graph = (
+            failed_generator_source_graph(
+                dag_path=dag_path, source_file=label, source=source, node=generator, pipeline=pipeline
+            )
+            if include_graph
+            else None
+        )
+        results.append(_LoadedDag(pipeline=pipeline, graph=graph))
+    return results
 
 
 def load_pipelines(
@@ -123,6 +231,52 @@ def load_pipelines(
     if pipeline is not None:
         pipelines = [p for p in pipelines if p.name == pipeline]
     excluded = set(exclude_dags or ())
+    _apply_exclusions(pipelines, excluded)
+    return pipelines
+
+
+def load_discovery_results(
+    source_path: Path,
+    pipeline: str | None = None,
+    *,
+    dbt_mode: str = "static",
+    exclude_dags: set[str] | None = None,
+) -> list[AirflowDiscoveryResult]:
+    """Loads Airflow DAGs into paired Pipeline IR and shared source graphs.
+
+    Args:
+        source_path: A DAG Python file or directory searched recursively for DAG files.
+        pipeline: Optional DAG identifier used to select one pipeline.
+        dbt_mode: dbt-factory render mode, either ``"static"`` or ``"pydabs"``.
+        exclude_dags: DAG identifiers retained in reporting but excluded from migration output.
+
+    Returns:
+        Paired pipeline and source-graph results after filtering and exclusion rewrites.
+    """
+    root = source_path if source_path.is_dir() else source_path.parent
+    results = [
+        result
+        for dag_path in discover_dags(source_path)
+        for result in load_airflow_dag_results(
+            dag_path,
+            dbt_mode=dbt_mode,
+            source_file=source_audit.source_label(dag_path, root),
+            source_root=root,
+        )
+    ]
+    if pipeline is not None:
+        results = [result for result in results if result.pipeline.name == pipeline]
+    excluded = set(exclude_dags or ())
+    pipelines = [result.pipeline for result in results]
+    _apply_exclusions(pipelines, excluded)
+    with_discovered_lineage(results)
+    for result in results:
+        sync_graph_translation_metadata(result.graph, result.pipeline)
+    return results
+
+
+def _apply_exclusions(pipelines: list[Pipeline], excluded: set[str]) -> None:
+    """Marks excluded DAGs and replaces included references to them."""
     for loaded in pipelines:
         if loaded.name in excluded:
             loaded.migration_status = "excluded"
@@ -137,7 +291,6 @@ def load_pipelines(
             )
     if excluded:
         _replace_excluded_dag_references(pipelines, excluded)
-    return pipelines
 
 
 def _replace_excluded_dag_references(pipelines: list[Pipeline], excluded: set[str]) -> None:

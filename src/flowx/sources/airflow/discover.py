@@ -1,9 +1,9 @@
 """Airflow discover phase: parse DAGs into a classified inventory.
 
-Mirrors the ADF discover contract: writes ``metadata/inventory.json`` and
-``metadata/profile_report.csv`` under the shared output dir. Independently audited
-task candidates drive deterministic, agentic, failed, and excluded counts; emitted
-IR tasks remain available for the per-task inventory.
+Mirrors the ADF discover contract: writes ``metadata/inventory.json``,
+``metadata/source_graphs.json``, and ``metadata/profile_report.csv`` under the shared
+output dir. Shared source graphs drive per-task inventory while independently audited
+task candidates drive deterministic, agentic, failed, and excluded counts.
 Exposes ``main(argv)`` so the adapter runs it in-process, like the ADF loader.
 """
 
@@ -17,9 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from flowx.adapter.predicates import walk_activities
+from flowx.discovery_inventory import build_source_inventory
+from flowx.discovery_reporting import project_inventory_reporting, summarize_inventory_reporting
+from flowx.discovery_serde import write_source_graphs
+from flowx.models.discovery import SourceGraph
 from flowx.models.ir import NotebookActivity, Pipeline, PlaceholderActivity
 from flowx.sources.adf.loader import clear_stale_outputs
-from flowx.sources.airflow.loader import load_pipelines
+from flowx.sources.airflow.discovery_reporting import pipeline_inventory_metadata
+from flowx.sources.airflow.loader import load_discovery_results
 
 logger = logging.getLogger(__name__)
 
@@ -42,87 +47,41 @@ def _classify(pipeline: Pipeline) -> list[dict[str, str]]:
     return items
 
 
-def build_inventory_dict(pipelines: list[Pipeline], source_dir: str) -> dict[str, Any]:
-    """Builds the inventory.json payload matching the ADF discover shape."""
+def build_inventory_dict(
+    pipelines: list[Pipeline],
+    source_dir: str,
+    *,
+    graphs: list[SourceGraph] | None = None,
+    source_graphs_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Builds the inventory.json payload matching the ADF discover shape.
+
+    *source_graphs_sha256* is the ``document_sha256`` of the ``source_graphs.json`` the graphs were written to,
+    recorded so later phases can tell which saved graphs the inventory describes.
+    """
+    if graphs is not None:
+        if [graph.name for graph in graphs] != [pipeline.name for pipeline in pipelines]:
+            raise ValueError("Airflow inventory requires exactly one matching source graph per pipeline")
+        return build_source_inventory(
+            graphs, source="airflow", source_dir=source_dir, source_graphs_sha256=source_graphs_sha256
+        )
     pipeline_entries: list[dict[str, Any]] = []
-    audited = deterministic = agentic = failed = excluded = 0
     for pipeline in pipelines:
         items = _classify(pipeline)
-        pipeline_audited = int(pipeline.audit.get("audited_activity_count", len(items)))
-        pipeline_deterministic = int(
-            pipeline.audit.get("deterministic_count", sum(1 for item in items if item["strategy"] == "deterministic"))
-        )
-        pipeline_agentic = int(
-            pipeline.audit.get("agentic_count", sum(1 for item in items if item["strategy"] == "agentic"))
-        )
-        pipeline_failed = int(pipeline.audit.get("failed_count", 0))
-        pipeline_excluded = int(pipeline.audit.get("excluded_count", 0))
-        coverage = (
-            round(100.0 * (pipeline_deterministic + pipeline_agentic) / pipeline_audited, 1)
-            if pipeline_audited
-            else 0.0
-        )
-        deterministic_coverage = (
-            round(100.0 * pipeline_deterministic / pipeline_audited, 1) if pipeline_audited else 0.0
-        )
-        audited += pipeline_audited
-        deterministic += pipeline_deterministic
-        agentic += pipeline_agentic
-        failed += pipeline_failed
-        excluded += pipeline_excluded
+        metadata = pipeline_inventory_metadata(pipeline, (item["strategy"] for item in items))
         pipeline_entries.append(
             {
                 "name": pipeline.name,
                 "activities": items,
-                "audited_activity_count": pipeline_audited,
-                "deterministic_count": pipeline_deterministic,
-                "agentic_count": pipeline_agentic,
-                "failed_count": pipeline_failed,
-                "excluded_count": pipeline_excluded,
-                "reconciliation_status": pipeline.reconciliation_status or "verified",
-                "migration_status": pipeline.migration_status,
-                "coverage_pct": coverage,
-                "deterministic_coverage_pct": deterministic_coverage,
-                "ready_to_deploy": is_ready_to_deploy(pipeline),
-                "findings": pipeline.not_translatable,
-                "transformations": pipeline.audit.get("transformations", []),
+                **project_inventory_reporting(metadata),
             }
         )
-    coverage = round(100.0 * (deterministic + agentic) / audited, 1) if audited else 0.0
-    deterministic_coverage = round(100.0 * deterministic / audited, 1) if audited else 0.0
-    reconciliation_status = (
-        "failed"
-        if any(pipeline.reconciliation_status == "failed" for pipeline in pipelines)
-        else "verified_with_gaps"
-        if any(pipeline.reconciliation_status == "verified_with_gaps" for pipeline in pipelines)
-        else "excluded"
-        if pipelines and all(pipeline.migration_status == "excluded" for pipeline in pipelines)
-        else "verified"
-    )
     return {
         "source": "airflow",
         "source_dir": source_dir,
         "pipelines": pipeline_entries,
-        "summary": {
-            "pipeline_count": len(pipelines),
-            "activity_count": audited,
-            "audited_activity_count": audited,
-            "deterministic_count": deterministic,
-            "agentic_count": agentic,
-            "unsupported_count": 0,
-            "failed_count": failed,
-            "excluded_count": excluded,
-            "coverage_pct": coverage,
-            "deterministic_coverage_pct": deterministic_coverage,
-            "ready_to_deploy_count": sum(1 for pipeline in pipelines if is_ready_to_deploy(pipeline)),
-            "reconciliation_status": reconciliation_status,
-        },
+        "summary": {"pipeline_count": len(pipelines), **summarize_inventory_reporting(pipeline_entries)},
     }
-
-
-def is_ready_to_deploy(pipeline: Pipeline) -> bool:
-    """Returns whether a DAG converted fully: verified, with no gap, placeholder, or failure left."""
-    return pipeline.migration_status != "excluded" and pipeline.reconciliation_status in (None, "verified")
 
 
 # Disclosures that change how the job behaves, printed after the summary so they are read, not just stored.
@@ -227,7 +186,9 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-    pipelines = load_pipelines(args.source_dir, pipeline=args.pipeline, exclude_dags=set(args.exclude_dag))
+    results = load_discovery_results(args.source_dir, pipeline=args.pipeline, exclude_dags=set(args.exclude_dag))
+    pipelines = [result.pipeline for result in results]
+    graphs = [result.graph for result in results]
     if not pipelines:
         logger.error("No Airflow DAGs found under %s (or none matched --pipeline).", args.source_dir)
         return 1
@@ -238,7 +199,10 @@ def main(argv: list[str] | None = None) -> int:
     metadata_dir = output_dir / "metadata"
     metadata_dir.mkdir(parents=True, exist_ok=True)
 
-    inventory = build_inventory_dict(pipelines, str(args.source_dir))
+    source_graphs = write_source_graphs(metadata_dir / "source_graphs.json", graphs, source="airflow")
+    inventory = build_inventory_dict(
+        pipelines, str(args.source_dir), graphs=graphs, source_graphs_sha256=source_graphs["document_sha256"]
+    )
     (metadata_dir / "inventory.json").write_text(json.dumps(inventory, indent=2), encoding="utf-8")
     _write_profile_csv(pipelines, metadata_dir / "profile_report.csv")
 
