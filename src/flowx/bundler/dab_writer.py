@@ -29,6 +29,7 @@ from flowx.bundler.inner_job_params import normalize_value
 from flowx.bundler.notebook_writer import content_signature, write_notebooks
 from flowx.bundler.prereqs_writer import ManualParameter, build_prereqs, render_setup_md
 from flowx.bundler.setup_generator import generate_setup_tasks
+from flowx.dbt.bundle_files import credential_named_project_files
 from flowx.lineage_serde import data_asset_from_dict, lineage_from_dict
 from flowx.models.dab import DabNotebook, SecretInstruction, SetupTask
 from flowx.models.ir import (
@@ -65,6 +66,12 @@ from flowx.preparer.workspace_downloader import (
     enable_workspace_downloads,
     prompt_for_auth_if_missing,
     set_profile,
+)
+from flowx.skipped_dags import (
+    failed_airflow_pipelines,
+    skipped_dag_reference_count,
+    unpackaged_trigger_targets,
+    without_skipped_dag_references,
 )
 from flowx.utils import to_lowercase_key
 
@@ -518,6 +525,7 @@ def write_bundle_group(
     schema: str = "default",
     bundle_name: str | None = None,
     skipped_pipelines: list[str] | None = None,
+    left_out_dags: list[str] | None = None,
 ) -> list[Path]:
     """Writes one DAB bundle holding every workflow in *workflows*.
 
@@ -760,6 +768,13 @@ def write_bundle_group(
         for inner in workflow.inner_workflows:
             generated_notebooks.extend(inner.notebooks)
     generated_notebooks = _dedupe_notebooks(generated_notebooks)
+    flagged = credential_named_project_files(notebook.relative_path for notebook in generated_notebooks)
+    if flagged:
+        _warn(
+            "dbt projects",
+            f"Copied YAML files whose names mention secrets or credentials: {', '.join(flagged)}. Check that they "
+            "hold no credentials before deploying; the Databricks dbt task generates its own profile.",
+        )
 
     def _write_generated(notebooks: list[DabNotebook]) -> None:
         root_artifacts = [notebook for notebook in notebooks if _is_bundle_root_artifact(notebook)]
@@ -834,10 +849,11 @@ def write_bundle_group(
         pydabs_dbt_factories=pydabs_dbt_factory_configs,
         airflow_backfills=airflow_backfill_configs,
         skipped_pipelines=list(skipped_pipelines or []),
+        left_out_dags=list(left_out_dags or []),
         required_variables={
             name: declaration["description"]
             for name, declaration in databricks_yml_dict.get("variables", {}).items()
-            if name in _CLUSTER_VARIABLES and "default" not in declaration
+            if name in _REQUIRED_VARIABLE_NAMES and "default" not in declaration
         },
         synthetic_default_parameters=list(_synthetic_default_parameters),
     )
@@ -1150,6 +1166,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--skip-failed-dags",
+        action="store_true",
+        help=(
+            "Airflow only: package every DAG that passed reconciliation and leave out the ones that failed, "
+            "instead of writing no bundle at all. A task that triggers a left-out DAG becomes a placeholder, "
+            "and its job's schedule is paused."
+        ),
+    )
+    parser.add_argument(
         "--group-spec",
         type=Path,
         default=None,
@@ -1172,10 +1197,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     review_counts: dict[str, int] = {}
+    skipped_dags = failed_airflow_pipelines(_read_report(args.report)) if args.skip_failed_dags else []
     report_failures = _report_reconciliation_failures(
         args.report,
         allow_unresolved_gaps=args.allow_unresolved_gaps,
         review_counts=review_counts,
+        skipped_dags=frozenset(skipped_dags),
     )
     from flowx.agentic import REVIEW_COUNTS_FILE
 
@@ -1190,6 +1217,15 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: translation report preflight failed; no bundle files were written.", file=sys.stderr)
         for failure in report_failures:
             print(f"  - {failure}", file=sys.stderr)
+        return 1
+    packaged_resources, record_error = _read_packaged_resources(args.output_dir)
+    if record_error:
+        print(
+            f"Error: {record_error}; no bundle files were written. Package removes the resource YAMLs it recorded "
+            "there and no longer writes, so fix the record, or delete it and remove stale resource YAMLs by hand, "
+            "or re-run discover, convert, and package.",
+            file=sys.stderr,
+        )
         return 1
 
     if args.profile:
@@ -1207,7 +1243,14 @@ def main(argv: list[str] | None = None) -> int:
             enable_workspace_downloads(True)
 
     print(f"Loading translation report: {args.report}")
-    workflows, skipped_pipelines = _load_report(args.report)
+    workflows, skipped_pipelines = _load_report(args.report, skipped_dags=frozenset(skipped_dags))
+    if skipped_dags:
+        print(
+            f"Warning: left out {len(skipped_dags)} Airflow DAG(s) that failed reconciliation "
+            f"(--skip-failed-dags): {', '.join(skipped_dags)}. Fix them and re-run discover, convert, and package "
+            "to include them.",
+            file=sys.stderr,
+        )
     if skipped_pipelines:
         print(
             f"Warning: skipped {len(skipped_pipelines)} malformed pipeline "
@@ -1218,6 +1261,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not workflows:
         # Distinguish "every entry was malformed" (something to fix) from a genuinely empty report.
+        if skipped_dags:
+            print(
+                "No pipelines to package: every Airflow DAG failed reconciliation and --skip-failed-dags left "
+                "them all out.",
+                file=sys.stderr,
+            )
+            return 1
         if skipped_pipelines:
             print(
                 "No valid pipelines to package: every entry in the report was malformed.",
@@ -1234,6 +1284,7 @@ def main(argv: list[str] | None = None) -> int:
     shared_airflow_bundle = len(workflows) > 1 and all(workflow.source == "airflow" for workflow in workflows)
 
     all_created: list[Path] = []
+    staged_resources: set[str] = set()
     bundle_dirs: list[Path] = []
 
     if shared_airflow_bundle:
@@ -1260,6 +1311,9 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            staged_resources = _staged_resources(staging_root)
+            if not _check_stale_resources(args.output_dir, packaged_resources, staged_resources):
+                return 1
         all_created.extend(
             write_bundle_group(
                 [_combine_airflow_workflows(workflows)],
@@ -1268,6 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
                 schema=args.schema,
                 bundle_name=combined_name,
                 skipped_pipelines=skipped_pipelines,
+                left_out_dags=skipped_dags,
             )
         )
         bundle_dirs = [args.output_dir]
@@ -1319,6 +1374,7 @@ def main(argv: list[str] | None = None) -> int:
                     schema=args.schema,
                     bundle_name=group_name,
                     skipped_pipelines=skipped_pipelines,
+                    left_out_dags=skipped_dags,
                 )
                 created_all.extend(created)
                 dirs.append(b_dir)
@@ -1352,6 +1408,9 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            staged_resources = _staged_resources(Path(temporary))
+            if not _check_stale_resources(args.output_dir, packaged_resources, staged_resources):
+                return 1
 
         group_created, bundle_dirs = _write_groups(args.output_dir, announce=True)
         all_created.extend(group_created)
@@ -1367,6 +1426,9 @@ def main(argv: list[str] | None = None) -> int:
         deploy_path.write_text(deploy_md, encoding="utf-8")
         all_created.append(deploy_path.resolve())
         print(f"  DEPLOY.md: deploy order for {len(groups)} bundle(s)")
+
+    for removed in _remove_stale_resources(args.output_dir, packaged_resources, staged_resources):
+        print(f"Removed {removed}, which an earlier package run wrote and this run did not")
 
     # Tier-0 structural check over the emitted bundle(s): duplicate task keys / job params,
     # dangling depends_on, undeclared {{job.parameters.X}}, leaked YAML anchors. Source-agnostic.
@@ -1393,7 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
     required = sorted(
-        {name for bundle_dir in bundle_dirs for name in _required_cluster_variables_in(bundle_dir / "databricks.yml")}
+        {name for bundle_dir in bundle_dirs for name in _required_variables_in(bundle_dir / "databricks.yml")}
     )
     print("\nNext steps:")
     print("  1. Review the generated notebooks in src/")
@@ -1405,18 +1467,128 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print("  3. Validate the bundle: databricks bundle validate")
         print("  4. Deploy: databricks bundle deploy -t dev")
-    return 1 if invariant_violations else 0
+    if invariant_violations:
+        return 1
+    return 0
 
 
-def _required_cluster_variables_in(databricks_yml: Path) -> set[str]:
-    """Returns the required cluster variables a written ``databricks.yml`` declares."""
+_PACKAGED_RESOURCES = Path("metadata") / "packaged_resources.json"
+
+
+def _is_resource_entry(relative: object) -> bool:
+    """Returns whether *relative* names a resource YAML a package run writes: ``[<bundle>/]resources/<name>.yml``."""
+    if not isinstance(relative, str):
+        return False
+    path = PurePosixPath(relative)
+    return (
+        not path.is_absolute()
+        and ".." not in path.parts
+        and len(path.parts) in {2, 3}
+        and path.parent.name == "resources"
+        and path.suffix == ".yml"
+    )
+
+
+def _read_packaged_resources(output_dir: Path) -> tuple[list[str], str | None]:
+    """Returns the resource YAMLs the last package run recorded, or an error when the record is damaged.
+
+    No record, as before a first run, means no earlier resources. A record that cannot be read or does not list
+    resource YAML paths is an error, since cleanup would otherwise silently keep the jobs it should remove.
+    """
+    record = output_dir / _PACKAGED_RESOURCES
+    if not record.exists() and not record.is_symlink():
+        return [], None
+    try:
+        entries = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        return [], f"{record} cannot be read: {error}"
+    if not isinstance(entries, list) or not all(_is_resource_entry(entry) for entry in entries):
+        return [], f"{record} must be a list of resources/<name>.yml paths"
+    return entries, None
+
+
+def _staged_resources(staging_root: Path) -> set[str]:
+    """Returns the resource YAMLs a staged bundle holds, relative to *staging_root*."""
+    return {
+        path.relative_to(staging_root).as_posix()
+        for path in staging_root.rglob("*.yml")
+        if _is_resource_entry(path.relative_to(staging_root).as_posix())
+    }
+
+
+def _unremovable_resources(output_dir: Path, previous: list[str], written: set[str]) -> list[str]:
+    """Returns the recorded resource YAMLs that this run does not write and cannot safely remove.
+
+    An entry under a symlinked folder is one, since removing it would change files outside *output_dir*.
+    """
+    root = output_dir.resolve()
+    blocked: list[str] = []
+    for relative in previous:
+        if relative in written:
+            continue
+        path = root / relative
+        folders = [root / folder for folder in PurePosixPath(relative).parents if str(folder) != "."]
+        if any(folder.is_symlink() for folder in folders) or (
+            path.exists() and not path.is_symlink() and path.is_dir()
+        ):
+            blocked.append(relative)
+    return blocked
+
+
+def _check_stale_resources(output_dir: Path, previous: list[str], written: set[str]) -> bool:
+    """Prints an error and returns False when a run writing *written* would leave a stale resource YAML it cannot
+    remove."""
+    blocked = _unremovable_resources(output_dir, previous, written)
+    if blocked:
+        print(
+            f"Error: earlier resource YAML(s) {', '.join(blocked)} would still deploy, and package cannot remove "
+            "them safely because they sit under a symlinked folder; no bundle files were written. Remove them by "
+            "hand, or replace the symlink with a plain folder, then re-run package.",
+            file=sys.stderr,
+        )
+    return not blocked
+
+
+def _remove_stale_resources(output_dir: Path, previous: list[str], written: set[str]) -> list[str]:
+    """Removes the resource YAMLs an earlier package run wrote into *output_dir* that this run did not write.
+
+    A bundle deploys every ``resources/*.yml``, so a job left from an earlier run, such as one for a DAG that is
+    now excluded or left out, would still deploy. Package records the resource YAMLs it writes, *written*, as
+    paths inside the bundle, even when a folder on the way is a symlink, in ``metadata/packaged_resources.json``
+    and removes only the recorded entries, so files flowx did not write stay.
+    A recorded entry that is now a symlink is removed as a link, never its target. An entry package cannot
+    remove safely stops package before it writes (see :func:`_check_stale_resources`); any such entry still
+    found here is kept in the record. Returns the removed paths, relative to *output_dir*.
+    """
+    root = output_dir.resolve()
+    blocked = set(_unremovable_resources(output_dir, previous, written))
+    removed: list[str] = []
+    for relative in previous:
+        if relative in written or relative in blocked:
+            continue
+        path = root / relative
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+            removed.append(relative)
+    record = root / _PACKAGED_RESOURCES
+    record.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=record.parent, prefix=f".{record.name}.", delete=False
+    ) as handle:
+        handle.write(json.dumps(sorted(written | blocked), indent=2) + "\n")
+    Path(handle.name).replace(record)
+    return removed
+
+
+def _required_variables_in(databricks_yml: Path) -> set[str]:
+    """Returns the required cluster and warehouse variables a written ``databricks.yml`` declares."""
     if not databricks_yml.is_file():
         return set()
     config = yaml.safe_load(databricks_yml.read_text(encoding="utf-8")) or {}
     variables = config.get("variables") or {}
     return {
         name
-        for name in _CLUSTER_VARIABLES
+        for name in _REQUIRED_VARIABLE_NAMES
         if isinstance(variables.get(name), dict) and "default" not in variables[name]
     }
 
@@ -2233,6 +2405,8 @@ def _wrap_pipeline_resource(resource: dict[str, Any]) -> dict[str, Any]:
 _VAR_REFERENCE_RE = re.compile(r"\$\{var\.([A-Za-z_][A-Za-z0-9_]*(?:-+[A-Za-z0-9_]+)*)\}")
 
 _CLUSTER_VARIABLES = frozenset({"node_type_id", "spark_version"})
+# Variables flowx declares without a default, which the user supplies for each target.
+_REQUIRED_VARIABLE_NAMES = _CLUSTER_VARIABLES | {"warehouse_id"}
 _BUILTIN_BUNDLE_VARIABLES = frozenset({"catalog", "schema"}) | _CLUSTER_VARIABLES
 
 
@@ -2938,11 +3112,15 @@ def _normalize_base_parameters(
     return resolved
 
 
-def _load_report(report_path: Path) -> tuple[list[PreparedWorkflow], list[str]]:
+def _load_report(
+    report_path: Path, *, skipped_dags: frozenset[str] = frozenset()
+) -> tuple[list[PreparedWorkflow], list[str]]:
     """Loads a translation report and reconstruct PreparedWorkflow objects.
 
     Args:
         report_path: Path to the translation report JSON file.
+        skipped_dags: Airflow pipelines to leave out, as if excluded. A task in another pipeline
+            that triggers one becomes a placeholder, and that pipeline's schedule is paused.
 
     Returns:
         A ``(workflows, skipped)`` tuple: one PreparedWorkflow per pipeline, plus the
@@ -2957,7 +3135,7 @@ def _load_report(report_path: Path) -> tuple[list[PreparedWorkflow], list[str]]:
     skipped: list[str] = []
 
     if "tasks" in report and "name" in report:
-        if report.get("migration_status") == "excluded":
+        if report.get("migration_status") == "excluded" or report.get("name") in skipped_dags:
             return workflows, skipped
         workflow = _pipeline_dict_to_workflow(report)
         workflows.append(workflow)
@@ -3004,12 +3182,17 @@ def _load_report(report_path: Path) -> tuple[list[PreparedWorkflow], list[str]]:
         # pipeline, each already in the single-pipeline {"name", "tasks", ...} IR shape. Route each
         # through the same machinery the single-pipeline branch uses. Mirrors the adapter's
         # _load_pipelines (adapter/__main__.py) so both report consumers agree on this shape.
+        unpackaged_targets = unpackaged_trigger_targets(report, skipped_dags)
         for index, pipeline_dict in enumerate(report["pipelines"]):
             if isinstance(pipeline_dict, dict) and "tasks" in pipeline_dict and "name" in pipeline_dict:
                 # Excluded pipelines (e.g. --exclude-dag) emit no Job by design; drop them without
                 # recording a skip, since they are intentionally absent rather than malformed.
-                if pipeline_dict.get("migration_status") == "excluded":
+                if pipeline_dict.get("migration_status") == "excluded" or pipeline_dict["name"] in skipped_dags:
                     continue
+                if skipped_dags:
+                    pipeline_dict = without_skipped_dag_references(
+                        pipeline_dict, skipped_dags, unpackaged_targets=unpackaged_targets
+                    )
                 workflows.append(_pipeline_dict_to_workflow(pipeline_dict))
             else:
                 # A non-conforming entry (corruption / an internal bug) is skipped so the other
@@ -3035,13 +3218,29 @@ def _load_report(report_path: Path) -> tuple[list[PreparedWorkflow], list[str]]:
     return workflows, skipped
 
 
+def _read_report(report_path: Path) -> Any:
+    """Returns a translation report's parsed JSON, or None when it cannot be read; the preflight reports why."""
+    try:
+        with report_path.open(encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def _report_reconciliation_failures(
-    report_path: Path, *, allow_unresolved_gaps: bool = False, review_counts: dict[str, int] | None = None
+    report_path: Path,
+    *,
+    allow_unresolved_gaps: bool = False,
+    review_counts: dict[str, int] | None = None,
+    skipped_dags: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Returns report-shape, source-contract, and reconciliation failures.
 
     Packaging is a security boundary for source reconciliation. A malformed report or an
     unrecognized status must fail closed rather than falling through as an empty/safe report.
+    A failed Airflow pipeline named in *skipped_dags* is not a failure, since it is left out of
+    the bundle; every other check still applies to it. A task that triggers it becomes a placeholder, which
+    counts as an unresolved gap, as for a DAG excluded with ``--exclude-dag``.
     """
     try:
         with report_path.open(encoding="utf-8") as handle:
@@ -3112,6 +3311,7 @@ def _report_reconciliation_failures(
     failures: list[str] = []
     airflow_statuses = {"verified", "verified_with_gaps", "verified_with_reviewed_resolutions", "failed"}
     required_airflow_audit_fields = {"source_file", "audited_activity_count", "transformations"}
+    unpackaged_targets = unpackaged_trigger_targets(report, skipped_dags) if skipped_dags else None
     for index, pipeline in enumerate(pipelines):
         label = f"pipeline[{index}]"
         if not isinstance(pipeline, dict):
@@ -3152,7 +3352,7 @@ def _report_reconciliation_failures(
         if status not in airflow_statuses:
             failures.append(f"{label}: unknown reconciliation_status {status!r} for Airflow")
             continue
-        if migration_status == "excluded":
+        if migration_status == "excluded" or name in skipped_dags:
             continue
         gap_findings = [
             finding
@@ -3168,12 +3368,24 @@ def _report_reconciliation_failures(
             counts["unreviewable_count"] = counts.get("unreviewable_count", 0) + max(
                 airflow_placeholder_count(pipeline) - gap_count, 0
             )
+        # Placeholders this run adds for tasks that trigger a left-out DAG are unreviewed gaps too.
+        left_out_references = (
+            skipped_dag_reference_count(pipeline, skipped_dags, unpackaged_targets=unpackaged_targets)
+            if skipped_dags
+            else 0
+        )
+        counts["unreviewed_count"] = counts.get("unreviewed_count", 0) + left_out_references
         # A reviewed report packages once every gap in gaps.json is accepted or declined; the placeholders review
         # cannot reach stay, as reported in unreviewable_count.
         if gap_findings and not allow_unresolved_gaps and (not reviewed_airflow_report or counts["unreviewed_count"]):
             failures.append(
                 f"{label}: unresolved Airflow gaps need every reviewable gap accepted or declined, or "
                 "--allow-unresolved-gaps (allow_unresolved_gaps=true through MCP)"
+            )
+        elif left_out_references and not allow_unresolved_gaps:
+            failures.append(
+                f"{label}: tasks that trigger a DAG left out by --skip-failed-dags become placeholders, which "
+                "require --allow-unresolved-gaps (allow_unresolved_gaps=true through MCP)"
             )
         if status != "failed":
             continue

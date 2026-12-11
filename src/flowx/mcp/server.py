@@ -25,6 +25,7 @@ from flowx.agentic import (
     classify_airflow_gaps,
 )
 from flowx.mcp import runner
+from flowx.skipped_dags import excluded_failed_pipelines, failed_airflow_pipelines
 
 
 def _allowed_origins() -> list[str]:
@@ -499,20 +500,51 @@ def _read_review_counts(out: Path) -> dict[str, int]:
     return {key: value for key, value in counts.items() if isinstance(key, str) and isinstance(value, int)}
 
 
-def _package_status(result: runner.AdapterResult, report: Any, counts: dict[str, int], *, reviewed: bool) -> str:
+def _without_pipelines(report: Any, names: list[str]) -> Any:
+    """Returns a parsed report without the named pipelines, such as the DAGs package leaves out."""
+    if not names or not isinstance(report, dict) or not isinstance(report.get("pipelines"), list):
+        return report
+    return {
+        **report,
+        "pipelines": [
+            entry for entry in report["pipelines"] if not (isinstance(entry, dict) and entry.get("name") in names)
+        ],
+    }
+
+
+def _package_status(
+    result: runner.AdapterResult,
+    report: Any,
+    counts: dict[str, int],
+    *,
+    reviewed: bool,
+    left_out_dags: list[str] | None = None,
+) -> str:
     """Returns what a package run produced, from the gaps left in *report* and its review *counts*.
 
     ``completed`` has no gap left. ``completed_with_reviewed_gaps`` is a reviewed report whose every reviewable
     gap was accepted or declined, with placeholders left. ``packaged_with_unresolved_gaps`` kept unreviewed gaps
-    with ``allow_unresolved_gaps``.
+    with ``allow_unresolved_gaps``. ``packaged_without_failed_dags`` has no gap left but leaves out
+    *left_out_dags*, the DAGs that failed reconciliation; their own gaps do not count, since they are not in the
+    bundle, but a task that triggers one is an unreviewed gap.
     """
     if not result.ok:
         return "failed"
-    if not airflow_gap_findings(report):
-        return "completed"
-    if reviewed and not counts.get("unreviewed_count"):
+    left_out_dags = left_out_dags or []
+    unreviewed = counts.get("unreviewed_count")
+    if not airflow_gap_findings(_without_pipelines(report, left_out_dags)) and not unreviewed:
+        return "packaged_without_failed_dags" if left_out_dags else "completed"
+    if reviewed and not unreviewed:
         return "completed_with_reviewed_gaps"
     return "packaged_with_unresolved_gaps"
+
+
+def _with_left_out_dags(package: dict[str, Any], left_out_dags: list[str]) -> dict[str, Any]:
+    """Returns a package result that also names the failed DAGs migrate excluded before converting."""
+    if not package["ok"] or not left_out_dags:
+        return package
+    status = "packaged_without_failed_dags" if package["status"] == "completed" else package["status"]
+    return {**package, "left_out_dags": left_out_dags, "status": status}
 
 
 def _cmd_package(p: dict[str, Any]) -> dict[str, Any]:
@@ -538,6 +570,8 @@ def _cmd_package(p: dict[str, Any]) -> dict[str, Any]:
         args += ["--keep-intermediates"]
     if p.get("allow_unresolved_gaps"):
         args += ["--allow-unresolved-gaps"]
+    if p.get("skip_failed_dags"):
+        args += ["--skip-failed-dags"]
     out = Path(output_dir)
     default_report = out / ".work" / "translation_report.stamped.json"
     if not default_report.exists():
@@ -545,13 +579,27 @@ def _cmd_package(p: dict[str, Any]) -> dict[str, Any]:
     report_path = Path(p["report_path"]) if p.get("report_path") else default_report
     report = runner.read_json(report_path)
     _review_counts_path(out).unlink(missing_ok=True)
+    left_out_dags = failed_airflow_pipelines(report) if p.get("skip_failed_dags") else []
     result = runner.run_adapter(args)
     counts = _read_review_counts(out)
-    status = _package_status(result, report, counts, reviewed=report_path.name == "translation_report.agentic.json")
+    status = _package_status(
+        result,
+        report,
+        counts,
+        reviewed=report_path.name == "translation_report.agentic.json",
+        left_out_dags=left_out_dags,
+    )
     setup_md = runner.read_text(out / "SETUP.md") or runner.read_text(out / "setup" / "SETUP.md")
     extra = _bundle_output(p, out) if result.ok else {}
     return _phase_result(
-        result, out, status=status, bundle_files=runner.list_tree(out), setup_md=setup_md, **counts, **extra
+        result,
+        out,
+        status=status,
+        left_out_dags=left_out_dags if result.ok and left_out_dags else None,
+        bundle_files=runner.list_tree(out),
+        setup_md=setup_md,
+        **counts,
+        **extra,
     )
 
 
@@ -579,6 +627,8 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
     schema = p.get("schema", "default")
     pipeline = p.get("pipeline")
     excluded_dags = _excluded_dags(p)
+    skip_failed_dags = source_name == "airflow" and bool(p.get("skip_failed_dags"))
+    left_out_dags: list[str] = []
     answers = p.get("answers") or []
     interactive = p.get("interactive", True)
     out = Path(output_dir)
@@ -615,12 +665,13 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
                 "status": "failed",
                 "error": f"Reviewed Airflow report not found: {reviewed_report}",
             }
-        package = _cmd_package({**p, "report_path": str(reviewed_report)})
+        left_out_dags = excluded_failed_pipelines(runner.read_json(reviewed_report)) if skip_failed_dags else []
+        package = _with_left_out_dags(_cmd_package({**p, "report_path": str(reviewed_report)}), left_out_dags)
         steps["package"] = package
         return {
             "ok": package["ok"],
             "status": package["status"],
-            **{key: package[key] for key in _REVIEW_COUNT_KEYS if key in package},
+            **{key: package[key] for key in (*_REVIEW_COUNT_KEYS, "left_out_dags") if key in package},
             "failed_phase": None if package["ok"] else "package",
             "report_path": str(reviewed_report),
             "steps": steps,
@@ -641,25 +692,49 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
                         f"Provide a source for '{source_name}' using one of: {_source_parameter_names(source_name)}."
                     ),
                 }
-            discover_args = ["discover", "--source", source_name, "--source-path", source, "--output-dir", output_dir]
-            if pipeline:
-                discover_args += ["--pipeline", pipeline]
-            for dag_id in excluded_dags:
-                discover_args += ["--exclude-dag", dag_id]
-            discover_res = runner.run_adapter(discover_args)
-            steps["discover"] = _phase_result(discover_res, out, inventory=runner.summarize_inventory(out))
-            if not discover_res.ok:
-                return {"ok": False, "status": "failed", "failed_phase": "discover", "steps": steps}
+            run_excluded = list(excluded_dags)
+            while True:
+                discover_args = [
+                    "discover",
+                    "--source",
+                    source_name,
+                    "--source-path",
+                    source,
+                    "--output-dir",
+                    output_dir,
+                ]
+                if pipeline:
+                    discover_args += ["--pipeline", pipeline]
+                for dag_id in run_excluded:
+                    discover_args += ["--exclude-dag", dag_id]
+                discover_res = runner.run_adapter(discover_args)
+                steps["discover"] = _phase_result(discover_res, out, inventory=runner.summarize_inventory(out))
+                if not discover_res.ok and not skip_failed_dags:
+                    return {"ok": False, "status": "failed", "failed_phase": "discover", "steps": steps}
 
-            convert_args = ["convert", "--source", source_name, "--output-dir", output_dir, "--source-path", source]
-            if pipeline:
-                convert_args += ["--pipeline", pipeline]
-            for dag_id in excluded_dags:
-                convert_args += ["--exclude-dag", dag_id]
-            convert_res = runner.run_adapter(convert_args)
-            steps["convert"] = _phase_result(convert_res, out, translation=runner.summarize_translation(out))
-            if not convert_res.ok:
-                return {"ok": False, "status": "failed", "failed_phase": "convert", "steps": steps}
+                convert_args = ["convert", "--source", source_name, "--output-dir", output_dir, "--source-path", source]
+                if pipeline:
+                    convert_args += ["--pipeline", pipeline]
+                for dag_id in run_excluded:
+                    convert_args += ["--exclude-dag", dag_id]
+                Path(report_path).unlink(missing_ok=True)
+                convert_res = runner.run_adapter(convert_args)
+                steps["convert"] = _phase_result(convert_res, out, translation=runner.summarize_translation(out))
+                if convert_res.ok and discover_res.ok:
+                    break
+                # Discover and convert exit 1 when a DAG failed reconciliation, even an excluded one. With
+                # skip_failed_dags, the failed DAGs are excluded and the phases re-run once; the run then goes on
+                # when the report just written has no included DAG that failed.
+                converted = runner.read_json(Path(report_path)) if skip_failed_dags else None
+                failed = failed_airflow_pipelines(converted)
+                if converted is not None and failed and not left_out_dags:
+                    left_out_dags = failed
+                    run_excluded += failed
+                    continue
+                if converted is not None and not failed:
+                    break
+                failed_phase = "discover" if not discover_res.ok and convert_res.ok else "convert"
+                return {"ok": False, "status": "failed", "failed_phase": failed_phase, "steps": steps}
 
         # Interactive gate: on the first (answerless) call, hand the full option schema to the agent.
         if source_name == "adf" and interactive and not answers:
@@ -702,7 +777,7 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
                 return {"ok": False, "status": "failed", "failed_phase": "apply_answers", "steps": steps}
 
         if source_name == "airflow":
-            report = runner.read_json(Path(report_path))
+            report = _without_pipelines(runner.read_json(Path(report_path)), left_out_dags)
             gap_findings = airflow_gap_findings(report)
             if gap_findings:
                 operator_gaps = [finding for finding in gap_findings if finding.get("code") == "operator_placeholder"]
@@ -785,16 +860,20 @@ def _cmd_migrate(p: dict[str, Any]) -> dict[str, Any]:
                     **state,
                     "steps": steps,
                     "next_action": next_action,
+                    **({"left_out_dags": left_out_dags} if left_out_dags else {}),
                     **({"prepare_unavailable": prepare_unavailable} if prepare_unavailable else {}),
                 }
 
         package_parameters = {key: value for key, value in p.items() if key != "report_path"}
-        package = _cmd_package({**package_parameters, "output_dir": output_dir, "catalog": catalog, "schema": schema})
+        package = _with_left_out_dags(
+            _cmd_package({**package_parameters, "output_dir": output_dir, "catalog": catalog, "schema": schema}),
+            left_out_dags,
+        )
         steps["package"] = package
         return {
             "ok": package["ok"],
             "status": package["status"],
-            **{key: package[key] for key in _REVIEW_COUNT_KEYS if key in package},
+            **{key: package[key] for key in (*_REVIEW_COUNT_KEYS, "left_out_dags") if key in package},
             "failed_phase": None if package["ok"] else "package",
             "steps": steps,
         }
@@ -928,10 +1007,13 @@ def build_server() -> FastMCP:
         - "workspace_paths": source(req), report_path(req), one source-specific input key | source_dir.
         - "package": output_dir, output_volume_path, output_workspace_path, report_path,
           catalog(default "main"), schema(default "default"), bundle_name, profile,
-          download_workspace_files(bool), keep_intermediates(bool), allow_unresolved_gaps(bool).
+          download_workspace_files(bool), keep_intermediates(bool), allow_unresolved_gaps(bool),
+          skip_failed_dags(bool, Airflow). With skip_failed_dags, the bundle leaves out the DAGs that failed
+          reconciliation, which the result lists in ``left_out_dags``; when that is all it leaves out, status is
+          "packaged_without_failed_dags".
         - "migrate": source(req), one source-specific input key (req unless resuming), output_dir,
           output_volume_path, output_workspace_path, catalog, schema, pipeline,
-          exclude_dag | exclude_dags (Airflow, repeatable list),
+          exclude_dag | exclude_dags (Airflow, repeatable list), skip_failed_dags(bool, Airflow, as for package),
           answers(ADF only, list of "ID=VALUE"), interactive(ADF only, bool, default true), lookup_csv,
           resume_agentic(bool) — runs discover→convert→package, returning the full
           option schema once (status "needs_input") when configuration is available. Airflow gaps pause

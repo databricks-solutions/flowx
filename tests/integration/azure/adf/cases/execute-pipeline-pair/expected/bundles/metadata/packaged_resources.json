@@ -1,0 +1,4 @@
+[
+  "child_pipeline/resources/child_pipeline.yml",
+  "complex_orchestration/resources/complex_orchestration.yml"
+]
