@@ -19,9 +19,9 @@ Read [`references/contract-v1.md`](references/contract-v1.md) and the pinned [`a
   --output-dir <output_dir>
 ```
 
-Preparation reparses the source, proves that it reproduces the deterministic report, and writes an immutable baseline, source snapshot, manifest, and `GapEnvelope v1` objects under `<output_dir>/.work/agentic/`. If the source or report no longer agrees, rerun convert first.
+Preparation reparses the source, proves that it reproduces the deterministic report, and writes an immutable baseline, source snapshot, manifest, and `GapEnvelope v1` objects under `<output_dir>/.work/agentic/`. Each envelope hash-binds its allowed replacement kinds and any `required_capability` beyond the leaf contract. If the source or report no longer agrees, rerun convert first.
 
-With MCP, call `flowx(command="resolve_agentic", parameters={"action": "prepare", "source": "airflow", "airflow_source_path": ..., "report_path": ..., "output_dir": ...})`.
+With MCP, call `flowx(command="resolve_agentic", parameters={"action": "prepare", "source": "airflow", "airflow_volume_path": ..., "report_path": ..., "output_dir": ...})`. The source may instead use `airflow_workspace_path`, `airflow_definitions`, or `airflow_source_path`.
 
 ## 2. Produce one candidate per gap
 
@@ -77,6 +77,8 @@ This records the staged candidates as declined. Prepared gaps without a staged c
 
 Use a reduced `--accept-gap` allowlist to reject selected candidates while retaining others. Use `--reset` to discard all accepted resolutions and start over from the deterministic baseline. A normal apply after a source edit is a hard failure: rerun convert and prepare instead of applying stale results. Reset is the recovery path and restores the durable baseline even after source drift or normal `.work/` pruning.
 
+With hosted MCP, every `action="apply"` call must resupply the same `airflow_volume_path`, `airflow_workspace_path`, `airflow_definitions`, or `airflow_source_path` used for prepare. The server removes each temporary hosted copy after the call, and apply verifies the resupplied source hashes before rebuilding from the immutable baseline.
+
 Package the reviewed report explicitly:
 
 ```bash
@@ -86,3 +88,18 @@ Package the reviewed report explicitly:
 ```
 
 Package replays the kept baseline and accepted candidates before writing bundle files. Missing, modified, or inconsistent evidence fails preflight.
+
+## How a migration ends
+
+Package and resume report `accepted_count` and `reviewed_count`, plus:
+
+- `unreviewed_count`: gaps in `gaps.json` not yet accepted or declined. That includes structural operators such as `BranchPythonOperator`, which no leaf candidate replaces but which review closes with a deferred candidate or a decline.
+- `unreviewable_count`: placeholders with no gap in `gaps.json`, such as one for a DAG-level callback, which review cannot reach.
+
+Through MCP, the status is one of:
+
+- `completed`: no gap is left.
+- `completed_with_reviewed_gaps`: a reviewed report in which every gap in `gaps.json` was accepted or declined, with placeholders left, such as declined, deferred, or unreviewable ones. It packages without a flag.
+- `packaged_with_unresolved_gaps`: gaps were left unreviewed, which packaging accepts only with explicit acknowledgment: `allow_unresolved_gaps=true` through MCP, or `--allow-unresolved-gaps` on the CLI. This covers a partial review, a reset, and packaging the deterministic report without review.
+
+Prepare copies only what the deterministic report needs into its snapshot: the DAG files, the scripts, templates, and modules that translation recorded, the package `__init__.py` files of recorded modules, and, from a recorded dbt project, only the files dbt reads. Other files, such as `.env` files or keys next to the DAGs or inside a dbt project, are never copied. It compares the new copy with the source root recorded at conversion, so a different hosted temporary folder does not invalidate the report. If the snapshot still exceeds its limits, migrate reports why and lists the gaps that look leaf-resolvable under `potential_leaf_gaps`: do not stage a candidate until prepare returns a fingerprint-bound envelope.

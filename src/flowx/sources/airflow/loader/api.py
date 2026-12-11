@@ -22,6 +22,7 @@ from flowx.sources.airflow.loader.dag_discovery import (
 )
 from flowx.sources.airflow.loader.lowering import _load_airflow_module
 from flowx.sources.airflow.loader.reconcile import pause_unfinished_schedule
+from flowx.sources.airflow.source_tree import source_files
 from flowx.utils import to_lowercase_key
 
 _HOST_PATTERN = re.compile(r"https://([A-Za-z0-9._-]*(?:azuredatabricks\.net|databricks\.com|cloud\.databricks\.com))")
@@ -179,7 +180,7 @@ def discover_dags(source_path: Path) -> list[Path]:
     gusty, or ``globals()`` is included so it is reported as a failed source rather than skipped.
     """
     source_path = Path(source_path)
-    candidates = [source_path] if source_path.is_file() else sorted(source_path.rglob("*.py"))
+    candidates = [source_path] if source_path.is_file() else source_files(source_path, "*.py")
     dags: list[Path] = []
     for candidate in candidates:
         if candidate.suffix != ".py":

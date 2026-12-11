@@ -483,3 +483,18 @@ def test_project_with_models_at_its_root_copies_root_resource_files(tmp_path: Pa
     copied = next((out / "src" / "dbt_projects").iterdir())
     files = sorted(path.relative_to(copied).as_posix() for path in copied.rglob("*") if path.is_file())
     assert files == ["dbt_project.yml", "orders.sql", "schema.yml"]
+
+
+def test_resource_folders_copy_only_dbt_files_while_asset_folders_copy_everything(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (project / "dbt_project.yml").write_text("name: intelsat_ca\nasset-paths: ['assets']\n", encoding="utf-8")
+    (project / "models" / "deploy_key.pem").write_text("-----BEGIN KEY-----\n", encoding="utf-8")
+    (project / "assets").mkdir()
+    (project / "assets" / "diagram.png").write_bytes(b"png")
+    _, out = _bundle(
+        tmp_path, DbtCommandActivity(name="t", task_key="t", commands=["dbt run"], project_dir=str(project))
+    )
+
+    copied = next((out / "src" / "dbt_projects").iterdir())
+    files = sorted(path.relative_to(copied).as_posix() for path in copied.rglob("*") if path.is_file())
+    assert files == ["assets/diagram.png", "dbt_project.yml", "models/dim.sql"]
