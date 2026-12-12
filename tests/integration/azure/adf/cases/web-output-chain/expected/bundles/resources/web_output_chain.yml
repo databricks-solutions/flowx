@@ -1,0 +1,19 @@
+resources:
+  jobs:
+    web_output_chain:
+      name: web-output-chain
+      tasks:
+      - task_key: call-api
+        notebook_task:
+          notebook_path: ../src/notebooks/call_api.py
+          base_parameters:
+            url: https://example.invalid/flowx
+            method: GET
+      - task_key: use-response
+        depends_on:
+        - task_key: call-api
+        existing_cluster_id: <DATABRICKS_CLUSTER_ID>
+        notebook_task:
+          notebook_path: /Shared/flowx/use-response
+          base_parameters:
+            record_id: '{{tasks.call-api.values.id}}'

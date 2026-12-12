@@ -49,6 +49,10 @@ Translates ADF Copy activities based on source/sink types:
 - **SQL to Delta** — JDBC read notebook
 - **Delta to Delta** — DLT pipeline with `pipeline_task`
 - Handles type mapping, column mapping, and partitioning from ADF typeProperties
+- Publishes `rowsCopied` as a task value when the sink is a Delta table (from the table's latest Delta history
+  entry, or the Auto Loader stream progress). File sinks publish nothing. Other ADF output fields
+  (`dataRead`, `dataWritten`, `rowsRead`, `copyDuration`, `throughput`, ...) are not published, so references to
+  them stay unset at runtime.
 
 ### DatabricksNotebook (`notebook.py`)
 
@@ -56,6 +60,9 @@ Direct 1:1 mapping. Extracts:
 - `notebookPath` from typeProperties
 - `baseParameters` mapped to task parameters
 - Linked service cluster config mapped to job cluster or existing cluster reference
+- Existing notebooks are referenced in place and publish only what they set themselves. When `notebookPath` is a
+  runtime expression, the generated dispatch stub publishes `runOutput` (the value passed to
+  `dbutils.notebook.exit`) and, if that value is a JSON object, each top-level key. Task values over 48 KB are skipped.
 
 ### DatabricksSparkJar (`spark_jar.py`)
 
@@ -99,7 +106,9 @@ Maps to a notebook that reads data and returns results via task values:
 Maps to a notebook that makes HTTP requests:
 - URL, method, headers, body from typeProperties
 - Authentication from linked service
-- Response captured as task value
+- Publishes task values for downstream `activity('X').output.<field>` references: every top-level key of a JSON
+  object response, `result` (the whole response as a JSON string), and `statusCode`. `result` and `statusCode` take
+  precedence over response keys of the same name. Values over 48 KB are skipped.
 
 ### Delete (`delete.py`)
 

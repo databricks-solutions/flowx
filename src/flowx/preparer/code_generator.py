@@ -29,6 +29,33 @@ if TYPE_CHECKING:
     )
 
 
+_TASK_VALUE_PUBLISHER = textwrap.dedent("""\
+    def publish_task_value(key, value):
+        serialized = json.dumps(value, default=str)
+        if len(serialized.encode()) > 48000:
+            print(f"Skipping task value {key!r}: larger than the 48 KB limit")
+            return
+        dbutils.jobs.taskValues.set(key=key, value=json.loads(serialized))
+""")
+
+
+def _rows_copied_snippet(activity: CopyActivity) -> str:
+    """Returns code that publishes ``rowsCopied`` after a Delta sink write.
+
+    The row count comes from the table's latest Delta history entry, so it
+    costs no extra pass over the data. File sinks write no history, so they
+    publish nothing and return an empty string.
+    """
+    if activity.sink_format not in (None, "delta"):
+        return ""
+    return textwrap.dedent("""\
+
+        metrics = spark.sql(f"DESCRIBE HISTORY {target_table} LIMIT 1").first()["operationMetrics"]
+        if "numOutputRows" in metrics:
+            dbutils.jobs.taskValues.set(key="rowsCopied", value=int(metrics["numOutputRows"]))
+    """)
+
+
 def generate_lookup_notebook(activity: LookupActivity, *, scope: str = "") -> str:
     """Generates a Python notebook that executes a lookup query.
 
@@ -433,6 +460,15 @@ def generate_web_activity_notebook(
         except ValueError:
             result = {"status_code": response.status_code, "text": response.text}
 
+    """)
+    body += _TASK_VALUE_PUBLISHER
+    body += textwrap.dedent("""\
+
+        if isinstance(result, dict):
+            for key, value in result.items():
+                publish_task_value(key, value)
+        publish_task_value("result", json.dumps(result))
+        publish_task_value("statusCode", response.status_code)
     """)
 
     return header + _command_separator() + body
@@ -1286,7 +1322,7 @@ def _generate_autoloader_body(activity: CopyActivity) -> str:
         )
 
         # Write to Delta table
-        (
+        query = (
             df.writeStream.format("delta")
             .option("checkpointLocation", checkpoint_path)
             .option("mergeSchema", "true")
@@ -1294,6 +1330,10 @@ def _generate_autoloader_body(activity: CopyActivity) -> str:
             .trigger(availableNow=True)
             .toTable(target_table)
         )
+        query.awaitTermination()
+
+        rows_copied = sum(progress["numInputRows"] for progress in query.recentProgress)
+        dbutils.jobs.taskValues.set(key="rowsCopied", value=rows_copied)
 
     """)
 
@@ -1388,6 +1428,7 @@ def _generate_jdbc_body(activity: CopyActivity, *, scope: str = "") -> str:
             # double the read cost.
         """)
             + _render_sink_write(activity, mode="append", indent="")
+            + _rows_copied_snippet(activity)
             + textwrap.dedent("""\
 
         """)
@@ -1430,6 +1471,7 @@ def _generate_jdbc_body(activity: CopyActivity, *, scope: str = "") -> str:
         # read cost.
     """)
         + _render_sink_write(activity, mode="overwrite", indent="")
+        + _rows_copied_snippet(activity)
         + textwrap.dedent("""\
 
     """)
@@ -1472,6 +1514,7 @@ def _generate_rest_copy_body(activity: CopyActivity) -> str:
         df = spark.createDataFrame(data)
     """)
         + _render_sink_write(activity, mode="overwrite", indent="")
+        + _rows_copied_snippet(activity)
         + textwrap.dedent("""\
 
     """)
@@ -1503,6 +1546,7 @@ def _generate_generic_copy_body(activity: CopyActivity) -> str:
         # Write to the sink defined by the ADF output dataset.
     """)
         + _render_sink_write(activity, mode="overwrite", indent="")
+        + _rows_copied_snippet(activity)
         + textwrap.dedent("""\
 
     """)

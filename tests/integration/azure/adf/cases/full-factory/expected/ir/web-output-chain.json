@@ -1,0 +1,42 @@
+{
+  "audit": {},
+  "migration_status": "included",
+  "name": "web-output-chain",
+  "not_translatable": [],
+  "parameters": null,
+  "reconciliation_status": null,
+  "schedule": null,
+  "tags": {
+    "pipeline": "web-output-chain",
+    "source": "adf"
+  },
+  "tasks": [
+    {
+      "method": "GET",
+      "name": "call-api",
+      "task_key": "call-api",
+      "type": "WebActivity",
+      "url": "https://example.invalid/flowx"
+    },
+    {
+      "base_parameters": {
+        "record_id": "{{tasks.call-api.values.id}}"
+      },
+      "cluster": {
+        "_adf_authentication": "MSI",
+        "existing_cluster_id": "<DATABRICKS_CLUSTER_ID>"
+      },
+      "depends_on": [
+        {
+          "outcome": "Succeeded",
+          "task_key": "call-api"
+        }
+      ],
+      "existing_cluster_id": "<DATABRICKS_CLUSTER_ID>",
+      "name": "use-response",
+      "notebook_path": "/Shared/flowx/use-response",
+      "task_key": "use-response",
+      "type": "NotebookActivity"
+    }
+  ]
+}

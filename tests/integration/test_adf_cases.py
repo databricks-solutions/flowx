@@ -108,6 +108,16 @@ def test_blob_event_expected_url_documents_known_arm_id_bug() -> None:
     assert any("url: <STORAGE_ACCOUNT_ID>" in path.read_text(encoding="utf-8") for path in matches)
 
 
+def test_web_output_reference_is_published_by_generated_notebook(case_results) -> None:
+    """A downstream task's reference to a Web activity output key is published by the Web notebook."""
+    output = case_results(CASES / "web-output-chain")["output"]
+    job = next(output.rglob("web_output_chain*.yml")).read_text(encoding="utf-8")
+    assert "{{tasks.call-api.values.id}}" in job
+    notebook = next(output.rglob("call_api.py")).read_text(encoding="utf-8")
+    assert "publish_task_value(key, value)" in notebook
+    assert 'publish_task_value("result", json.dumps(result))' in notebook
+
+
 def test_live_definition_allowlist_rejects_translation_changes() -> None:
     """ADF defaults may be added, but translation-affecting activity policy may not."""
     fixture = {"properties": {"activities": [{"name": "wait", "type": "Wait"}]}}

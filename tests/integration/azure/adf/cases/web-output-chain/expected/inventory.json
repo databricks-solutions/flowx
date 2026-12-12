@@ -1,0 +1,48 @@
+{
+  "pipelines": [
+    {
+      "activities": [
+        {
+          "dependencies": [],
+          "name": "call-api",
+          "strategy": "deterministic",
+          "task_key": "call-api",
+          "type": "WebActivity"
+        },
+        {
+          "dependencies": [
+            {
+              "conditions": [
+                "Succeeded"
+              ],
+              "resolved": true,
+              "upstream": "call-api"
+            }
+          ],
+          "depends_on": [
+            "call-api"
+          ],
+          "name": "use-response",
+          "strategy": "deterministic",
+          "task_key": "use-response",
+          "type": "DatabricksNotebook"
+        }
+      ],
+      "lineage": {
+        "control_edges": [],
+        "data_edges": []
+      },
+      "name": "web-output-chain"
+    }
+  ],
+  "source": "adf",
+  "source_graphs_sha256": "14f4c7998f6ee12c9c03d295410817c807900ae726da227ed257221c0b29820f",
+  "summary": {
+    "activity_count": 2,
+    "agentic_count": 0,
+    "coverage_pct": 100.0,
+    "deterministic_count": 2,
+    "pipeline_count": 1,
+    "unsupported_count": 0
+  }
+}

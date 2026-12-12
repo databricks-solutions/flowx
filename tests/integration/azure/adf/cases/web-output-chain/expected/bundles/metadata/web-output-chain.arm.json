@@ -1,0 +1,40 @@
+{
+  "name": "web-output-chain",
+  "properties": {
+    "activities": [
+      {
+        "name": "call-api",
+        "type": "WebActivity",
+        "typeProperties": {
+          "method": "GET",
+          "url": "https://example.invalid/flowx"
+        }
+      },
+      {
+        "dependsOn": [
+          {
+            "activity": "call-api",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "linkedServiceName": {
+          "referenceName": "databricks-parameterized",
+          "type": "LinkedServiceReference"
+        },
+        "name": "use-response",
+        "type": "DatabricksNotebook",
+        "typeProperties": {
+          "baseParameters": {
+            "record_id": {
+              "type": "Expression",
+              "value": "@activity('call-api').output.id"
+            }
+          },
+          "notebookPath": "/Shared/flowx/use-response"
+        }
+      }
+    ]
+  }
+}
