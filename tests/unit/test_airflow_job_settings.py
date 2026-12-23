@@ -93,10 +93,41 @@ def test_manual_dag_with_a_start_date_has_no_schedule(tmp_path: Path) -> None:
     assert pipeline.reconciliation_status == "verified"
 
 
-def test_verified_job_keeps_its_schedule_active(tmp_path: Path) -> None:
+def test_verified_job_waits_for_cutover(tmp_path: Path) -> None:
     pipeline = _load(tmp_path, ", start_date=pendulum.datetime(2024, 1, 1, tz='UTC')")
 
     assert pipeline.reconciliation_status == "verified"
+    assert pipeline.schedule["pause_status"] == "PAUSED"
+    assert _transformation(pipeline, "schedule_paused_until_migration_completes") is not None
+    assert _job(tmp_path, pipeline)["schedule"]["pause_status"] == "PAUSED"
+    setup = (tmp_path / "bundle" / "SETUP.md").read_text()
+    assert "Plan the Airflow cutover" in setup
+    assert "flowx_deployment_root" in setup
+    config = yaml.safe_load((tmp_path / "bundle" / "databricks.yml").read_text())
+    assert "default" not in config["variables"]["flowx_deployment_root"]
+    assert "flowx_deployment_root" in config["targets"]["dev"]["variables"]
+    for target in ("staging", "prod"):
+        assert config["targets"][target]["workspace"]["root_path"] == (
+            "${var.flowx_deployment_root}/${bundle.name}/${bundle.target}"
+        )
+    assert "first unpublished batch" in setup
+
+
+@pytest.mark.parametrize(
+    ("schedule", "field"),
+    [
+        ({"kind": "schedule", "quartz_cron_expression": "0 0 1 * * ?", "timezone_id": "UTC"}, "schedule"),
+        ({"kind": "periodic", "interval": 2, "unit": "DAYS"}, "trigger"),
+        ({"kind": "file_arrival", "url": "/Volumes/main/raw/incoming/"}, "trigger"),
+        ({"kind": "table_update", "table_names": ["main.raw.orders"], "condition": "ANY_UPDATED"}, "trigger"),
+        ({"kind": "continuous"}, "continuous"),
+    ],
+)
+def test_repackaging_an_active_airflow_report_starts_paused(tmp_path: Path, schedule: dict, field: str) -> None:
+    pipeline = _load(tmp_path, "")
+    pipeline.schedule = {**schedule, "pause_status": "UNPAUSED"}
+    job = _job(tmp_path, pipeline)
+    assert job[field]["pause_status"] == "PAUSED"
     assert pipeline.schedule["pause_status"] == "UNPAUSED"
 
 

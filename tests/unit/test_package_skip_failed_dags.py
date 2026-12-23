@@ -68,7 +68,7 @@ def test_skip_failed_dags_packages_the_others(tmp_path: Path, capsys: pytest.Cap
     assert _package(output, "--skip-failed-dags") == 0
 
     assert sorted(path.stem for path in (output / "resources").glob("*.yml")) == ["good"]
-    assert _job(output, "good")["schedule"]["pause_status"] == "UNPAUSED"
+    assert _job(output, "good")["schedule"]["pause_status"] == "PAUSED"
     assert "left out 1 Airflow DAG(s) that failed reconciliation" in capsys.readouterr().err
 
 

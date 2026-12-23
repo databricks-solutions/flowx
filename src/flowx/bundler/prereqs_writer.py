@@ -139,6 +139,7 @@ class Prereqs:
     # config dict ({pipeline, catchup, date_resolver}). History is replayed via a native Databricks
     # backfill that overrides the resolver's trigger-instant parameters.
     airflow_backfills: list[dict[str, Any]] = field(default_factory=list)
+    airflow_schedules: list[str] = field(default_factory=list)
     # Report entries dropped by _load_report because they were not a dict with 'name' and 'tasks'.
     # Each entry is a human-readable identifier (the pipeline name, or ``index N`` when unnamed) so a
     # skipped pipeline is surfaced rather than silently missing from the bundle.
@@ -174,6 +175,7 @@ class Prereqs:
             and not self.hoisted_global_variables
             and not self.pydabs_dbt_factories
             and not self.airflow_backfills
+            and not self.airflow_schedules
             and not self.skipped_pipelines
             and not self.left_out_dags
             and not self.required_variables
@@ -392,6 +394,7 @@ def build_prereqs(
     hoisted_global_variables: dict[str, dict[str, Any]] | None = None,
     pydabs_dbt_factories: list[dict[str, Any]] | None = None,
     airflow_backfills: list[dict[str, Any]] | None = None,
+    airflow_schedules: list[str] | None = None,
     skipped_pipelines: list[str] | None = None,
     required_variables: dict[str, str] | None = None,
     synthetic_default_parameters: list[dict[str, str]] | None = None,
@@ -446,6 +449,7 @@ def build_prereqs(
         hoisted_global_variables=dict(hoisted_global_variables or {}),
         pydabs_dbt_factories=list(pydabs_dbt_factories or []),
         airflow_backfills=list(airflow_backfills or []),
+        airflow_schedules=list(airflow_schedules or []),
         skipped_pipelines=list(skipped_pipelines or []),
         left_out_dags=list(left_out_dags or []),
         required_variables=dict(required_variables or {}),
@@ -453,12 +457,13 @@ def build_prereqs(
     )
 
 
-def render_setup_md(prereqs: Prereqs, *, bundle_name: str) -> str:
+def render_setup_md(prereqs: Prereqs, *, bundle_name: str, airflow_bundle: bool = False) -> str:
     """Renders a :class:`Prereqs` into a human-readable ``SETUP.md``.
 
     Args:
         prereqs: Collected dependencies for this bundle.
         bundle_name: Bundle name (used in the header).
+        airflow_bundle: Include instructions for selecting the release target directory.
 
     Returns:
         Markdown source as a string.  Always begins with a header so the
@@ -469,13 +474,27 @@ def render_setup_md(prereqs: Prereqs, *, bundle_name: str) -> str:
         "",
     ]
 
+    if airflow_bundle:
+        lines.extend(
+            [
+                "Development uses your workspace home. For staging and production, set `flowx_deployment_root` "
+                "to a stable workspace directory owned by the release identity. The bundle appends its name "
+                "and target. Validate with `databricks bundle validate --strict -t staging "
+                '--var "flowx_deployment_root=$RELEASE_ROOT"` and supply the same value at deployment. '
+                "Preserve the existing state path when updating a deployment to avoid creating duplicate jobs.",
+                "",
+            ]
+        )
+
     if prereqs.is_empty():
         lines.extend(
             [
-                "This bundle has no external prerequisites. Deploy it and run the job:",
+                "Validate the development target and deploy it:"
+                if airflow_bundle
+                else "This bundle has no external prerequisites. Deploy it and run the job:",
                 "",
                 "```bash",
-                "databricks bundle validate",
+                "databricks bundle validate --strict -t dev" if airflow_bundle else "databricks bundle validate",
                 "databricks bundle deploy -t dev",
                 "```",
                 "",
@@ -484,7 +503,9 @@ def render_setup_md(prereqs: Prereqs, *, bundle_name: str) -> str:
         return "\n".join(lines)
 
     lines.append(
-        "Complete every step below before running the bundle. "
+        "Review the prerequisites and plan the schedule handoff before deploying."
+        if prereqs.airflow_schedules
+        else "Complete every step below before running the bundle. "
         "Deployment itself is **not** listed — it is the step that comes *after* everything here."
     )
     lines.append("")
@@ -780,6 +801,26 @@ def render_setup_md(prereqs: Prereqs, *, bundle_name: str) -> str:
             tod_spec = entry.get("time_of_day_note", "")
             lines.append(f"| `{pipeline}` | `{frequency}` | `{interval}` | `{tod_spec}` |")
         lines.append("")
+
+    if prereqs.airflow_schedules:
+        lines.extend(
+            [
+                "## Plan the Airflow cutover",
+                "",
+                "Automatic triggers start `PAUSED` for "
+                + ", ".join(f"`{name}`" for name in sorted(prereqs.airflow_schedules))
+                + ". Manual and API calls can still run these jobs.",
+                "",
+                "1. Resolve gaps and compare isolated outputs for the same business date.",
+                "2. Pause Airflow and other callers. Drain queued and active runs, including child jobs. "
+                "Record the committed batches and check for missing intervals.",
+                "3. Enable only the reviewed trigger in the target bundle. Verify the deployed state and first output. "
+                "Repackaging generates paused triggers again.",
+                "4. To roll back, pause Jobs, drain and reconcile again, then resume Airflow "
+                "from the first unpublished batch. Skip already committed dates.",
+                "",
+            ]
+        )
 
     if prereqs.airflow_backfills:
         backfills = sorted(prereqs.airflow_backfills, key=lambda config: config.get("pipeline", ""))

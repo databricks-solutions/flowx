@@ -19,6 +19,8 @@ flowchart TD
 
 The [branch](checks.yml) accepts the strings `true` and `false`. An excluded alternative does not block a successful arm. A failed arm blocks the join, and [all excluded dependencies exclude the join](https://docs.databricks.com/aws/en/jobs/run-if). The optional row check catches swapped amounts even when daily totals match. The mandatory [Delta check](reconcile_delta.py) independently aggregates candidate silver, checks the close, writes two date-scoped audit tables with [replaceWhere](https://docs.databricks.com/aws/en/delta/selective-overwrite), and runs the [same reconciliation SQL](../sql/reconcile.sql) against those tables. A discrepancy leaves the audit rows available for inspection. Only a successful check releases the final JSON publisher.
 
+To practice transferring ownership, use the [schedule and rollback drill](../cutover/README.md) after deployment. Select one drill per fresh development bundle so each starts with unpublished dates.
+
 ## Reproduce the development test
 
 These commands use real serverless compute and a new managed volume. Use a personal development profile with permission to create a schema, volume, tables and jobs. Use a fresh, simple lowercase schema name and never reuse a production path. Start in the Flowx checkout after completing [the local comparison](../run.sh). Set `LOCAL_RUN` to the temporary directory printed by that run, `CATALOG` to a simple lowercase development catalog name, and `DATABRICKS_CONFIG_PROFILE` to the intended CLI profile.

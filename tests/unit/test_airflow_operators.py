@@ -1491,7 +1491,7 @@ def test_timedelta_schedule_becomes_periodic():
         "with DAG(dag_id='d', schedule_interval=timedelta(days=2)) as dag:\n"
         "    pass\n"
     )
-    assert p.schedule == {"kind": "periodic", "interval": 2, "unit": "DAYS", "pause_status": "UNPAUSED"}
+    assert p.schedule == {"kind": "periodic", "interval": 2, "unit": "DAYS", "pause_status": "PAUSED"}
 
 
 def test_subhour_timedelta_schedule_becomes_quartz_cron():
@@ -1505,13 +1505,13 @@ def test_subhour_timedelta_schedule_becomes_quartz_cron():
         "kind": "schedule",
         "quartz_cron_expression": "0 0/30 * * * ?",
         "timezone_id": "UTC",
-        "pause_status": "UNPAUSED",
+        "pause_status": "PAUSED",
     }
 
 
 def test_continuous_schedule_becomes_continuous_job_mode():
     p = _load("from airflow import DAG\nwith DAG(dag_id='d', schedule='@continuous') as dag:\n    pass\n")
-    assert p.schedule == {"kind": "continuous", "pause_status": "UNPAUSED"}
+    assert p.schedule == {"kind": "continuous", "pause_status": "PAUSED"}
 
 
 def test_dag_timezone_extracted_into_cron_schedule():

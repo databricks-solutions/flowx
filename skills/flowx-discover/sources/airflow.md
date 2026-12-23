@@ -55,7 +55,7 @@ Classified:           100.0% of tasks (converted or placeholder; not readiness)
 Reconciliation:       verified_with_gaps
 
 Job settings to review:
-  - nightly_load: The job's schedule is emitted paused because the migration has open gaps or placeholder tasks. Unpause it once every task is converted and checked.
+  - nightly_load: The job's schedule is emitted paused. Resolve gaps, verify outputs, pause Airflow and drain active runs before enabling the new trigger.
 ```
 
 Lead with **Converted %** and **Ready to deploy**. **Classified** counts placeholders too, so 100% there

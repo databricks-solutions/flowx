@@ -20,6 +20,7 @@ def build(reviewed: Path, destination: Path, catalog: str, schema: str):
     settings = yaml.safe_load((reviewed / "databricks.yml").read_text())
     settings["bundle"]["name"] = schema
     settings["targets"] = {"dev": {"mode": "development"}}
+    settings.get("variables", {}).pop("flowx_deployment_root", None)
     (destination / "databricks.yml").write_text(yaml.safe_dump(settings, sort_keys=False))
     for key in ("daily_orders", "ingest_orders", "transform_orders", "publish_orders"):
         filename = f"{key}.yml"
