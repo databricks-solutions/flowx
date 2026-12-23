@@ -413,6 +413,7 @@ def _load_airflow_module(
             source=source,
             call_source=call_source,
             default_args=visitor.default_args_for(var),
+            has_dag_parameters="params" in visitor.dag_kwargs,
             template_search_paths=template_search_paths,
             source_root=source_root,
         )

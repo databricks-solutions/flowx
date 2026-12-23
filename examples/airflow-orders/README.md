@@ -2,6 +2,8 @@
 
 Pass the business date to every task and verify a close record for that same date before publishing. In this reference, three Airflow DAGs become three Lakeflow Jobs. A fourth, hand-authored parent job waits for the requested batch, sequences the children and passes an explicit date and isolated output root. All four jobs start on demand. A successful upstream run alone says nothing about which partition it processed.
 
+**For the Airflow handoff**, follow the [hybrid test](hybrid/README.md) after the local comparison. It uses a real Databricks provider call, both validation branches and a one-cent discrepancy to check whether a Delta failure stops publication and reaches Airflow.
+
 ## Run the comparison locally
 
 From the Flowx checkout, run the following command with Bash, uv and the Databricks CLI on your path. The script uses Python 3.12 and installs isolated dependencies using uv. It creates a temporary Airflow metadata database and requests the CLI's local bundle schema. It makes no deployment and needs no cloud credentials.

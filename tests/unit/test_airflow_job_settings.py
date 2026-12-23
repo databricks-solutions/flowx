@@ -284,3 +284,71 @@ def test_file_arrival_trigger_queues_runs(tmp_path: Path) -> None:
 
     assert pipeline.schedule["kind"] == "file_arrival"
     assert _job(tmp_path, pipeline)["queue"] == {"enabled": True}
+
+
+@pytest.mark.parametrize("operator", ["DatabricksRunNowOperator", "DatabricksRunNowDeferrableOperator"])
+def test_run_now_keeps_named_parameters_through_packaging(tmp_path: Path, operator: str) -> None:
+    pipeline = _load(
+        tmp_path,
+        ", params={'business_date': '', 'run_full_validation': 'true'}",
+        imports=f"from airflow.providers.databricks.operators.databricks import {operator}\n",
+        task=(
+            f"{operator}(task_id='run_orders', job_id=1234, wait_for_termination=True, "
+            "job_parameters={'business_date': '{{ params.business_date }}', "
+            "'run_full_validation': '{{ params.run_full_validation }}'})"
+        ),
+    )
+    job = _job(tmp_path, pipeline)
+    bundle = yaml.safe_load((tmp_path / "bundle" / "databricks.yml").read_text())
+    assert "sync" not in bundle
+    (task,) = job["tasks"]
+    assert task["run_job_task"] == {
+        "job_id": "1234",
+        "job_parameters": {
+            "business_date": "{{job.parameters.business_date}}",
+            "run_full_validation": "{{job.parameters.run_full_validation}}",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "job_id=lookup_id()",
+        "job_id=1234, job_parameters=load_parameters()",
+        "job_id=1234, job_parameters={'day': choose()}",
+        "job_id=1234, job_parameters={'config': {'nested': 1}}",
+        "job_id=1234, job_parameters={'a': 'b'}, notebook_params={'c': 'd'}",
+        "job_id=1234, python_params=['date', '2026-12-01']",
+        "job_id=1234, jar_params=['a']",
+        "job_id=1234, wait_for_termination=False",
+        "job_id=1234, idempotency_token='batch-1'",
+    ],
+)
+def test_run_now_preserves_unrepresented_calls_for_review(tmp_path: Path, arguments: str) -> None:
+    pipeline = _load(
+        tmp_path,
+        "",
+        imports="from airflow.providers.databricks.operators.databricks import DatabricksRunNowOperator\n",
+        task=f"DatabricksRunNowOperator(task_id='run_orders', {arguments})",
+    )
+    (task,) = pipeline.tasks
+    assert isinstance(task, PlaceholderActivity)
+    assert arguments in task.raw_definition["source"]
+    assert pipeline.schedule["pause_status"] == "PAUSED"
+
+
+@pytest.mark.parametrize("forwarding", ["", ", forward_dag_params=True", ", forward_dag_params=False"])
+def test_run_now_requires_review_for_implicit_dag_parameter_forwarding(tmp_path: Path, forwarding: str) -> None:
+    pipeline = _load(
+        tmp_path,
+        ", params={'business_date': '2026-12-01'}",
+        imports="from airflow.providers.databricks.operators.databricks import DatabricksRunNowOperator\n",
+        task=f"DatabricksRunNowOperator(task_id='orders', job_id=1234{forwarding})",
+    )
+    (task,) = pipeline.tasks
+    if forwarding.endswith("False"):
+        assert _job(tmp_path, pipeline)["tasks"][0]["run_job_task"] == {"job_id": "1234"}
+    else:
+        assert isinstance(task, PlaceholderActivity)
+        assert "forwarding" in task.comment

@@ -676,6 +676,8 @@ def write_bundle_group(
         require_cluster_variables=workflow.source == "airflow",
         extra_variables=extra_variable_declarations,
         pydabs_resources=pydabs_resource_entries,
+        include_sources=any(item.source != "airflow" for item in workflows)
+        or any(not _is_bundle_root_artifact(file) for file in _bundle_files(workflows, catalog, schema)),
     )
     databricks_yml_path.write_text(
         yaml.dump(
@@ -2058,6 +2060,7 @@ def _build_databricks_yml(
     require_cluster_variables: bool = True,
     extra_variables: dict[str, Any] | None = None,
     pydabs_resources: list[str] | None = None,
+    include_sources: bool = True,
 ) -> dict[str, Any]:
     """Builds the root ``databricks.yml`` configuration as a dict.
 
@@ -2079,6 +2082,7 @@ def _build_databricks_yml(
         extra_variables: Additional variable declarations (name -> DAB
             declaration dict) to merge into the ``variables`` block, e.g.
             the source-side variables a Lakeflow Connect pipeline references.
+        include_sources: Whether the bundle writes files under src/.
         pydabs_resources: ``python.resources`` entries (``<module>:load_resources``)
             for dbt-factory PyDABs hooks. When present, a ``python:`` block is
             emitted so ``bundle deploy`` runs each hook to build its dbt job.
@@ -2130,18 +2134,10 @@ def _build_databricks_yml(
         "include": [
             "resources/*.yml",
         ],
-        # Force the generated notebook sources into the deploy sync set. DABs derives its
-        # sync set by honoring .gitignore, and the default output dir (./flowx_output) is
-        # commonly gitignored, which would otherwise make `bundle deploy` upload zero files
-        # and leave the job's notebooks missing. A nested .gitignore negation can't recover
-        # this (git won't re-include a path under an excluded parent), so sync.include is the
-        # only reliable override. Harmless when the dir isn't ignored.
-        "sync": {
-            "include": [
-                "src/**",
-            ],
-        },
     }
+    if include_sources:
+        # Gitignored output directories need an explicit sync glob, but strict validation rejects unmatched globs.
+        config["sync"] = {"include": ["src/**"]}
     if pydabs_resources:
         # PyDABs hooks build dbt jobs at deploy time; venv_path points at the project's own venv
         # (created by `make setup` / `uv sync`), which must have `databricks-dbt-factory` installed.

@@ -133,6 +133,7 @@ class OperatorContext:
 
     Attributes:
         task_id: The Airflow task_id.
+        has_dag_parameters: Whether the DAG may forward parameters to a called job.
         task_key: Sanitized Databricks task key.
         operator: Operator class name (e.g. ``KubernetesPodOperator``).
         kwargs: The operator call's keyword arguments as AST nodes.
@@ -157,6 +158,7 @@ class OperatorContext:
     functions: dict[str, ast.FunctionDef]
     source: str
     call_source: str = ""
+    has_dag_parameters: bool = False
     default_args: dict[str, ast.expr] = field(default_factory=dict)
     template_search_paths: tuple[Path, ...] = ()
     consumed_arguments: set[str] = field(default_factory=set)
@@ -983,18 +985,32 @@ def _build_databricks_notebook(ctx: OperatorContext) -> Activity:
 
 
 def _build_run_now(ctx: OperatorContext) -> Activity:
+    """Maps a synchronous call with an explicit job ID and named string parameters."""
     job_id = literal_value(ctx.kwargs.get("job_id"))
-    params = (
-        literal_value(ctx.kwargs.get("notebook_params"))
-        or literal_value(ctx.kwargs.get("python_params"))
-        or literal_value(ctx.kwargs.get("jar_params"))
-    )
+    if not re.fullmatch(r"[1-9][0-9]*", str(job_id)):
+        return _placeholder(ctx, "Resolve the numeric ID of the existing Databricks job before chaining it.")
+    arguments = ctx.default_args | ctx.kwargs
+    if "wait_for_termination" in arguments and literal_value(arguments["wait_for_termination"]) is not True:
+        return _placeholder(ctx, "Run Job waits for completion. Review the caller's asynchronous submission policy.")
+    if "job_parameters" in arguments and "notebook_params" in arguments:
+        return _placeholder(ctx, "Choose one parameter source for the target job.")
+    parameters = None
+    parameter_node = arguments.get("job_parameters") or arguments.get("notebook_params")
+    if parameter_node is not None:
+        parameters = literal_value(parameter_node)
+        if not isinstance(parameters, dict) or not all(
+            isinstance(key, str) and key and isinstance(value, str) for key, value in parameters.items()
+        ):
+            return _placeholder(ctx, "Resolve the job parameters to a static mapping of names to strings.")
+    if not parameters and ctx.has_dag_parameters and "notebook_params" not in arguments:
+        if literal_value(arguments.get("forward_dag_params")) is not False:
+            return _placeholder(ctx, "Check implicit DAG parameter forwarding in the source provider version.")
     return RunJobActivity(
         name=ctx.task_id,
         task_key=ctx.task_key,
         job_name=ctx.task_key,
-        existing_job_id=str(job_id) if job_id is not None else None,
-        job_parameters={k: str(v) for k, v in params.items()} if isinstance(params, dict) else None,
+        existing_job_id=str(job_id),
+        job_parameters=parameters,
     )
 
 
@@ -1190,6 +1206,9 @@ def build_placeholder_with_comment(ctx: OperatorContext, comment: str) -> Placeh
     return _placeholder(ctx, comment)
 
 
+_RUN_NOW_KWARGS = frozenset(
+    {"job_id", "job_parameters", "notebook_params", "wait_for_termination", "forward_dag_params"}
+)
 _OPERATOR_CONSUMED_KWARGS: dict[str, frozenset[str]] = {
     "PythonOperator": frozenset({"python_callable", "op_args", "op_kwargs"}),
     "BranchPythonOperator": frozenset({"python_callable", "op_args", "op_kwargs"}),
@@ -1201,8 +1220,8 @@ _OPERATOR_CONSUMED_KWARGS: dict[str, frozenset[str]] = {
     "SparkSubmitOperator": frozenset({"application", "java_class", "application_args"}),
     "DatabricksSubmitRunOperator": frozenset({"json"}),
     "DatabricksSubmitRunDeferrableOperator": frozenset({"json"}),
-    "DatabricksRunNowOperator": frozenset({"job_id", "notebook_params", "python_params", "jar_params"}),
-    "DatabricksRunNowDeferrableOperator": frozenset({"job_id", "notebook_params", "python_params", "jar_params"}),
+    "DatabricksRunNowOperator": _RUN_NOW_KWARGS,
+    "DatabricksRunNowDeferrableOperator": _RUN_NOW_KWARGS,
     "DatabricksNotebookOperator": frozenset({"notebook_path", "notebook_params"}),
     "DatabricksSqlOperator": frozenset({"sql"}),
     "DatabricksSQLStatementsOperator": frozenset({"sql"}),
