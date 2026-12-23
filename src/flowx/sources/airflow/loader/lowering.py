@@ -25,7 +25,7 @@ from flowx.sources.airflow.loader.activity_templates import (
 )
 from flowx.sources.airflow.loader.ast_utils import _sanitize_task_key, _span
 from flowx.sources.airflow.loader.dataproc_graph import plan_dataproc
-from flowx.sources.airflow.loader.dbt import _build_dbt_factory
+from flowx.sources.airflow.loader.dbt import _build_dbt_factory, cosmos_review_reason
 from flowx.sources.airflow.loader.graph import (
     _expand_group_edges,
     _rewire_dropped,
@@ -144,12 +144,7 @@ def _load_airflow_module(
         if downstream_var in upstreams and upstream_var in var_to_task_key:
             upstreams[downstream_var].append(upstream_var)
 
-    # Sensor / schedule precedence. Airflow semantics are "run on schedule, THEN wait for data",
-    # and Databricks treats schedule / file_arrival / table_update as mutually-exclusive job trigger
-    # types -- so a data sensor lifts to a file_arrival/table_update *trigger* only when it stands at
-    # the DAG root AND no cron/timedelta schedule is present. With a schedule (cron AND-THEN wait) or
-    # mid-DAG (an ordering gate, not the DAG's entry condition), the sensor is retained as a polling
-    # task instead of being silently dropped.
+    # Independent job triggers cannot express a scheduled run followed by a wait.
     start_date_node = visitor.dag_kwargs.get("start_date") or visitor.default_args.get("start_date")
     start_date = static_start_date(start_date_node, visitor.timezone or _extract_timezone(start_date_node))
     schedule = _schedule_from_interval(
@@ -224,7 +219,8 @@ def _load_airflow_module(
         trigger_candidate = _root_trigger_sensor(visitor.operators, upstreams, set(var_task_ids))
         if trigger_candidate is not None:
             trigger_var, covered_tasks = trigger_candidate
-            trigger = _trigger_from_sensor(*visitor.operators[trigger_var][1:])
+            _, sensor_operator, sensor_arguments = visitor.operators[trigger_var]
+            trigger = _trigger_from_sensor(sensor_operator, visitor.default_args_for(trigger_var) | sensor_arguments)
             if trigger is not None:
                 schedule = trigger
                 dropped.add(trigger_var)
@@ -372,7 +368,8 @@ def _load_airflow_module(
         dep_keys.discard(task_key if operator not in ops.DBT_CLI_OPERATORS else dbt_factory_key)
         depends_on = [Dependency(task_key=k, outcome=outcome) for k in sorted(dep_keys)] or None
 
-        if operator in ops.COSMOS_CONSTRUCTS:
+        cosmos_review = cosmos_review_reason(kwargs) if operator in ops.COSMOS_CONSTRUCTS else None
+        if operator in ops.COSMOS_CONSTRUCTS and not cosmos_review:
             append_task(
                 _build_dbt_factory(task_id, task_key, [kwargs], depends_on, dbt_mode, operator_types=[operator]),
                 var,
@@ -420,7 +417,7 @@ def _load_airflow_module(
             source_root=source_root,
         )
         builder = ops.OPERATOR_REGISTRY.get(operator, ops.build_placeholder)
-        activity = builder(ctx)
+        activity = ops.build_placeholder_with_comment(ctx, cosmos_review) if cosmos_review else builder(ctx)
         if var in dataproc_plan.retained_reasons:
             activity = _replace_with_placeholder(ctx, activity, dataproc_plan.retained_reasons[var])
         elif var in dataproc_plan.clusters and not isinstance(activity, PlaceholderActivity):

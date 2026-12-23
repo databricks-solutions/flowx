@@ -607,8 +607,8 @@ def trigger_rule_mapping(task_kwargs: dict[str, ast.expr]) -> TriggerRuleMapping
             outcome="NONE_FAILED",
             status="approximate",
             message=(
-                "Databricks NONE_FAILED preserves the no-upstream-failure requirement but may run "
-                "when every upstream task was skipped or excluded."
+                "Databricks NONE_FAILED excludes the join when all dependencies are excluded. "
+                "Verify that Airflow skips become exclusions, not successful no-ops or upstream failures."
             ),
         )
     if rule in _TRIGGER_RULE_TO_RUN_IF:

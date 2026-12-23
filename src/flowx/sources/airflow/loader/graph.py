@@ -90,7 +90,7 @@ def _root_trigger_sensor(
 
     Only a sensor with no upstreams (the DAG's entry gate) can lift to a file_arrival /
     table_update trigger: mid-DAG sensors are ordering gates within the run and must stay
-    as tasks. The sensor must reach every non-sensor task; otherwise lifting it would gate
+    as tasks. The sensor must reach every other task; otherwise lifting it would gate
     independent work that Airflow did not gate. File sensors win over table sensors when both
     qualify. A table/SQL sensor lifts only when it names a literal table.
     """
@@ -110,8 +110,6 @@ def _root_trigger_sensor(
             stack.extend(adjacency.get(current, ()))
         return descendants
 
-    sensor_vars = {var for var, (_id, operator, _kwargs) in operators.items() if operator.endswith("Sensor")}
-    required = all_task_vars - sensor_vars
     candidates = [
         var
         for var, (_id, operator, _kwargs) in operators.items()
@@ -126,7 +124,7 @@ def _root_trigger_sensor(
     )
     for candidate in candidates:
         descendants = _descendants(candidate)
-        if required <= descendants:
+        if all_task_vars - {candidate} <= descendants:
             return candidate, descendants
     return None
 
@@ -137,16 +135,22 @@ def _trigger_from_sensor(operator: str, kwargs: dict[str, ast.expr]) -> dict[str
     File sensors (S3/GCS/File/HDFS) -> ``trigger.file_arrival``; table sensors with a literal
     ``table_name`` -> ``trigger.table_update``. Returns None when the sensor can't lift.
     """
+    # A new event cannot guarantee the same batch or replay behavior as an existence check.
+    identity = {"task_id", "dag"}
     if operator in ops.FILE_SENSORS:
-        url = ops.file_sensor_path(kwargs) or "<file_arrival_url>"
-        return {"kind": "file_arrival", "url": url, "pause_status": "UNPAUSED"}
-    if operator in ops.TABLE_SENSORS:
+        if kwargs.keys() - identity - {"bucket_key", "bucket_name", "bucket", "object", "filepath", "filepath_"}:
+            return None
+        url = ops.file_sensor_path(kwargs)
+        if not url or not url.endswith("/"):
+            return None
+        return {"kind": "file_arrival", "url": url, "pause_status": "PAUSED"}
+    if operator in ops.TABLE_SENSORS and not kwargs.keys() - identity - {"table_name"}:
         table_name = ops.literal_str(kwargs.get("table_name"))
-        if table_name is not None:
+        if table_name and "{" not in table_name:
             return {
                 "kind": "table_update",
                 "table_names": [table_name],
                 "condition": "ANY_UPDATED",
-                "pause_status": "UNPAUSED",
+                "pause_status": "PAUSED",
             }
     return None

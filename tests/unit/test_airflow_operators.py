@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -401,7 +402,7 @@ def test_table_sensor_lifts_to_table_update_trigger():
         "kind": "table_update",
         "table_names": ["main.silver.events"],
         "condition": "ANY_UPDATED",
-        "pause_status": "UNPAUSED",
+        "pause_status": "PAUSED",
     }
 
 
@@ -453,6 +454,7 @@ def test_external_task_sensor_becomes_manual_cross_dag_placeholder():
     task = _by_key(p)["wait_up"]
     assert isinstance(task, PlaceholderActivity)
     assert "logical run" in task.comment
+    assert "do not match business dates" in task.comment
 
 
 def test_http_sensor_with_relative_endpoint_becomes_placeholder():
@@ -652,9 +654,11 @@ def test_structural_only_dag_emits_completion_sentinel():
 def test_cosmos_dbt_task_group_becomes_dbt_factory():
     p = _load(
         "from airflow import DAG\n"
-        "from cosmos import DbtTaskGroup, ProjectConfig, ProfileConfig\n"
+        "from cosmos import DbtTaskGroup, ProjectConfig, ProfileConfig, RenderConfig\n"
+        "from cosmos.constants import TestBehavior\n"
         "with DAG(dag_id='d') as dag:\n"
         "    dbt = DbtTaskGroup(group_id='t', project_config=ProjectConfig('/opt/proj'),\n"
+        "                       render_config=RenderConfig(test_behavior=TestBehavior.AFTER_EACH),\n"
         "                       profile_config=ProfileConfig(profile_name='p', target_name='prod'))\n"
     )
     task = _by_key(p)["t"]
@@ -901,7 +905,7 @@ def test_file_sensor_lifts_to_file_arrival_trigger():
         "    wait >> go\n"
     )
     assert set(_by_key(p)) == {"go"}  # sensor is not a task
-    assert p.schedule == {"kind": "file_arrival", "url": "s3://landing/in/", "pause_status": "UNPAUSED"}
+    assert p.schedule == {"kind": "file_arrival", "url": "s3://landing/in/", "pause_status": "PAUSED"}
 
 
 def test_s3_sensor_trigger_combines_bucket_and_relative_key():
@@ -915,7 +919,7 @@ def test_s3_sensor_trigger_combines_bucket_and_relative_key():
     assert p.schedule == {
         "kind": "file_arrival",
         "url": "s3://landing/incoming/",
-        "pause_status": "UNPAUSED",
+        "pause_status": "PAUSED",
     }
 
 
@@ -2342,3 +2346,142 @@ def test_string_constant_rebuilt_from_itself_keeps_its_value(tmp_path: Path, upd
 
     assert isinstance(task, NotebookActivity)
     assert "ls /data/raw" in task.generated_source
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "bucket_key='s3://landing/orders/{{ ds }}/*.json', wildcard_match=True",
+        "bucket_key='s3://landing/orders/*.json'",
+        "bucket_name=bucket(), bucket_key='orders/'",
+        "bucket_key='s3://landing/orders/', soft_fail=True",
+        "bucket_key='s3://landing/orders/', check_fn=is_closed",
+        "bucket_key='s3://landing/orders/', timeout=get_timeout()",
+        "bucket_key='s3://landing/orders/', poke_interval=0",
+    ],
+)
+@pytest.mark.parametrize("schedule", ["None", "'0 6 * * *'"])
+def test_sensor_cannot_drop_a_predicate_or_invent_a_deadline(arguments, schedule):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "from airflow.operators.bash import BashOperator\n"
+        f"with DAG(dag_id='orders', schedule={schedule}):\n"
+        "    publish = BashOperator(task_id='publish', bash_command='echo publish')\n"
+        f"    wait = S3KeySensor(task_id='wait', {arguments})\n"
+        "    wait >> publish\n"
+    )
+    if schedule == "None":
+        assert pipeline.schedule is None
+    else:
+        assert pipeline.schedule["kind"] == "schedule"
+        assert pipeline.schedule["pause_status"] == "PAUSED"
+    assert isinstance(_by_key(pipeline)["wait"], PlaceholderActivity)
+    assert [item.task_key for item in _by_key(pipeline)["publish"].depends_on] == ["wait"]
+
+
+def test_specific_close_key_retains_poll_interval_and_deadline(monkeypatch):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "with DAG(dag_id='orders', default_args={'poke_interval': 0.5}):\n"
+        "    wait = S3KeySensor(task_id='wait', bucket_key='s3://landing/close.json', timeout=60 * 60)\n"
+    )
+    assert pipeline.schedule is None
+    source = _by_key(pipeline)["wait"].generated_source
+    assert "POKE_INTERVAL = 0.5" in source
+    assert "TIMEOUT = 3600" in source
+    pauses = []
+    monkeypatch.setattr("time.sleep", pauses.append)
+    key = "s3://landing/close.json"
+    wrong_key = SimpleNamespace(isFile=lambda: True, path=f"{key}/other.json")
+    close = SimpleNamespace(isFile=lambda: True, path=key)
+    listings = iter([[], [wrong_key], [close]])
+    utilities = SimpleNamespace(fs=SimpleNamespace(ls=lambda path: next(listings)))
+    exec(source, {"dbutils": utilities})
+    assert pauses == [0.5, 0.5]
+
+
+def test_inherited_soft_fail_blocks_sensor_lifting():
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        "with DAG(dag_id='orders', default_args={'soft_fail': True}):\n"
+        "    gate = FileSensor(task_id='gate', filepath='/Volumes/main/landing/orders/')\n"
+    )
+    assert pipeline.schedule is None
+    assert isinstance(_by_key(pipeline)["gate"], PlaceholderActivity)
+
+
+def test_dynamic_sql_cannot_be_reduced_to_table_existence():
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.common.sql.sensors.sql import SqlSensor\n"
+        "with DAG(dag_id='orders'):\n"
+        "    gate = SqlSensor(task_id='gate', table_name='main.orders.closed', sql=build_query())\n"
+    )
+    assert pipeline.schedule is None
+    assert isinstance(_by_key(pipeline)["gate"], PlaceholderActivity)
+
+
+def test_independent_sensor_roots_remain_separate_tasks():
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "with DAG(dag_id='orders'):\n"
+        "    left = S3KeySensor(task_id='left', bucket_key='s3://landing/left/')\n"
+        "    right = S3KeySensor(task_id='right', bucket_key='s3://landing/right/')\n"
+        "    publish = BashOperator(task_id='publish', bash_command='echo publish')\n"
+        "    [left, right] >> publish\n"
+    )
+    assert pipeline.schedule is None
+    assert {item.task_key for item in _by_key(pipeline)["publish"].depends_on} == {"left", "right"}
+
+
+def test_sql_sensor_polls_until_first_cell_is_truthy(monkeypatch):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from datetime import timedelta\n"
+        "from airflow.providers.common.sql.sensors.sql import SqlSensor\n"
+        "with DAG(dag_id='orders'):\n"
+        "    wait = SqlSensor(task_id='wait', sql='SELECT ready FROM closes', timeout=timedelta(hours=1))\n"
+    )
+    results = iter([[], [(0, 1)], [(None,)], [("",)], [("0",)]])
+    pauses = []
+    monkeypatch.setattr("time.sleep", pauses.append)
+    spark = SimpleNamespace(sql=lambda query: SimpleNamespace(take=lambda count: next(results)))
+    namespace = {"spark": spark}
+    exec(_by_key(pipeline)["wait"].generated_source, namespace)
+    assert pauses == [60] * 4
+    assert namespace["TIMEOUT"] == 3600
+
+
+@pytest.mark.parametrize(
+    "render_config",
+    [
+        "RenderConfig(select=['stg_orders'])",
+        "RenderConfig(exclude=['tag:experimental'])",
+        "RenderConfig(selector='nightly')",
+        "RenderConfig(test_behavior=TestBehavior.NONE)",
+        "RenderConfig(**settings)",
+        "config_from_environment()",
+    ],
+)
+def test_scoped_cosmos_group_cannot_run_the_whole_manifest(render_config):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "from cosmos import DbtTaskGroup, ProjectConfig, RenderConfig\n"
+        "with DAG(dag_id='orders'):\n"
+        "    ingest = BashOperator(task_id='ingest', bash_command='echo ingest')\n"
+        "    transform = DbtTaskGroup(group_id='transform', project_config=ProjectConfig('/orders'), "
+        f"render_config={render_config})\n"
+        "    publish = BashOperator(task_id='publish', bash_command='echo publish')\n"
+        "    ingest >> transform >> publish\n"
+    )
+    tasks = _by_key(pipeline)
+    assert isinstance(tasks["transform"], PlaceholderActivity)
+    assert "Cosmos" in tasks["transform"].comment
+    assert tasks["transform"].depends_on[0].task_key == "ingest"
+    assert tasks["publish"].depends_on[0].task_key == "transform"
