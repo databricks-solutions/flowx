@@ -50,7 +50,7 @@ Any operator not listed becomes a `PlaceholderActivity` **and** a `gaps.json` en
 operator's raw source for review. The legacy `merge_agentic` command is disabled for Airflow; eligible one-task leaf gaps may use the fingerprint-bound `flowx-resolve-airflow-gaps` workflow. The
 safe fallback is a flagged, failing task rather than a silent omission. Callables that read Airflow task context
 (`**context` / `ti`) or XCom, and runtime-branching decorators, take the same route rather than
-emitting code that fails at runtime.
+emitting code that fails at runtime. An unused catch-all argument such as `**_context` is compatible with a notebook. Reading or forwarding it, or inspecting local variables, requires review.
 
 When a gap uses project code the DAG file imports (a custom operator class, an imported `python_callable`, a query string, or a shared `default_args`), its `raw_definition.imported_sources` (or the finding's `details.imported_sources` for a DAG setting) lists each import with the definition's source. The definition is looked up from the DAG's folder up to the folder discover was pointed at, never through a symbolic link leading outside; a module that is not there is recorded as `unresolved`. Airflow and standard library imports are not listed.
 

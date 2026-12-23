@@ -112,9 +112,38 @@ def test_python_callable_carries_annotated_module_constant():
     assert "LIMIT: int = 7" in _by_key(p)["work"].generated_source
 
 
+def test_python_operator_ignores_unused_context():
+    pipeline = _load(
+        "import json\n"
+        "from airflow import DAG\n"
+        "from airflow.operators.python import PythonOperator\n"
+        "def work(amount, **_context):\n    return json.dumps(amount * 2)\n"
+        "with DAG(dag_id='d') as dag:\n"
+        "    t = PythonOperator(task_id='work', python_callable=work, op_kwargs={'amount': 10})\n"
+    )
+    task = _by_key(pipeline)["work"]
+    assert isinstance(task, NotebookActivity)
+    assert task.generated_source.count("import json") == 1
+    assert "result = work(**op_kwargs)" in task.generated_source
+    assert task.base_parameters == {"__flowx_op_kwargs": '{"amount": 10}'}
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["locals()", "vars()", "eval('context')", "dict(**context)", "(lambda: context['ds'])()"],
+)
+def test_python_operator_with_indirect_context_access_requires_review(expression):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.operators.python import PythonOperator\n"
+        f"def work(**context):\n    return {expression}\n"
+        "with DAG(dag_id='d') as dag:\n"
+        "    t = PythonOperator(task_id='work', python_callable=work)\n"
+    )
+    assert isinstance(_by_key(pipeline)["work"], PlaceholderActivity)
+
+
 def test_python_operator_with_context_kwarg_becomes_placeholder():
-    # A callable taking **context can't run without the Airflow runtime; route to a gap
-    # rather than emitting a notebook that fails at runtime.
     p = _load(
         "from airflow import DAG\n"
         "from airflow.operators.python import PythonOperator\n"
