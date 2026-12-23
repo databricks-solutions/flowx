@@ -1,6 +1,6 @@
 # How do I migrate three Airflow DAGs without publishing the wrong day's orders?
 
-Pass the business date to every task and verify a close record for that same date before publishing. In this reference, three Airflow DAGs become three Lakeflow Jobs. A fourth, hand-authored parent job sequences the children and passes an explicit date and isolated output root. All four jobs start on demand. A successful upstream run alone says nothing about which partition it processed.
+Pass the business date to every task and verify a close record for that same date before publishing. In this reference, three Airflow DAGs become three Lakeflow Jobs. A fourth, hand-authored parent job waits for the requested batch, sequences the children and passes an explicit date and isolated output root. All four jobs start on demand. A successful upstream run alone says nothing about which partition it processed.
 
 ## Run the comparison locally
 
@@ -17,7 +17,7 @@ The first line names a fresh working directory. Retain it for review. The run le
 | `orders/metadata/inventory.json` | Three verified DAGs. Failures or gaps invalidate the automatic route for this example. |
 | `evidence/translation_report.json` | Translation report captured before packaging prunes intermediate files. |
 | `orders/resources/` and `orders/src/` | Original Flowx-generated jobs and notebooks. |
-| `reviewed/resources/daily_orders.yml` | The additional parent job. Compare it with [the reviewed source](reviewed/resources/daily_orders.yml). |
+| `reviewed/resources/daily_orders.yml` and `reviewed/src/wait_for_batch.py` | The additional parent job and its [readiness check](reviewed/src/wait_for_batch.py). Compare it with [the reviewed source](reviewed/resources/daily_orders.yml). |
 | `airflow.log`, `baseline/`, `shadow/` | Local Airflow task runs and separate file trees for the source and candidate. Inspect these after a failed comparison. |
 
 ## What gets compared?
@@ -28,7 +28,11 @@ flowchart TD
     F --> A["Airflow 3.1.5 · DAG.test()"]
     F --> D["daily_orders · reviewed parent"]
     A --> A1["ingest_orders → transform_orders → publish_orders"]
-    D --> J1["Run Job · ingest_orders"]
+    D --> G{"Both files present and<br/>close date matches?"}
+    G -->|Missing| W["Wait 60 seconds<br/>Fail after one hour per attempt"]
+    W --> G
+    G -->|Wrong date| X["Fail before ingest"]
+    G -->|Ready| J1["Run Job · ingest_orders"]
     J1 --> J2["Run Job · transform_orders"]
     J2 --> J3["Run Job · publish_orders"]
     A1 --> B["Baseline · bronze / silver / gold"]
@@ -40,6 +44,10 @@ flowchart TD
 ```
 
 The [source](dags/orders.py) uses an external caller to run the DAGs in order. [baseline.py](baseline.py) performs that role locally. Flowx preserves each DAG boundary. The reviewed parent owns the cross-job order that the external caller previously supplied. Keep the children unscheduled and run only the parent during a replay.
+
+The added wait makes a caller assumption explicit. Publish the order file first and the immutable close record last. The parent looks only in the requested date directory. A missing file causes a retry within the current attempt. Malformed JSON, a wrong close date or a permissions error fails the check. The publish step checks the date, count and cents again. Polling occupies compute, and a Jobs retry can restart the one-hour clock. Use an external readiness signal or a short fail-and-repair policy for long waits.
+
+For a 06:00 Airflow schedule followed by a dated S3 wildcard, resolve the logical date using the source timetable before passing it to the parent. This fixture uses one fixed filename per date. A [file arrival trigger](https://docs.databricks.com/aws/en/jobs/file-arrival-triggers) watches a directory recursively and cannot express that wildcard or deadline. A [SQL condition](https://docs.databricks.com/aws/en/jobs/trigger-sql-conditions) decides whether an event starts a run. A query returning a single row containing zero still passes a row-existence check.
 
 | Stage | Required behavior | Failure boundary |
 | --- | --- | --- |
@@ -55,6 +63,7 @@ Run December 2 first and then backfill December 1. Order A appears on both dates
 
 | Scenario | Required result |
 | --- | --- |
+| Missing close, then late orders | A neighboring close cannot release the batch. The local test advances the clock by an hour and verifies no bronze output. With a valid close and delayed orders, it injects the file on the first simulated poll. |
 | Original DAGs and generated notebooks | Identical bronze, silver and gold JSON on both dates, plus agreement with the supplied close records. |
 | Wrong close date with matching totals, then wrong total with a matching date | A mismatched date blocks initial publication. A mismatched total leaves previously published gold unchanged. A corrected retry succeeds. |
 | Duplicate delivery and replay | One copy of order B. Replaying December 1 preserves the exact gold bytes and leaves December 2 untouched. |
@@ -62,6 +71,16 @@ Run December 2 first and then backfill December 1. Order A appears on both dates
 | Matching but empty results | Both sides missing an expected date must fail. An extra duplicate or missing shadow row must also fail. |
 
 [compare.py](compare.py) executes the generated Python files with a minimal local widget adapter and checks parent dependencies and parameter references. It understands only these example tasks. [reconcile.py](reconcile.py) runs [reconcile.sql](sql/reconcile.sql) with DuckDB. In a SQL warehouse, expose three views scoped to the same comparison window. Use `expected_dates(business_date)` from an independent, nonempty manifest and `baseline_daily` and `shadow_daily` with `business_date`, `order_count` and `total_cents`. Require zero discrepancy rows. Also compare order keys and amounts before aggregation. Equal totals can conceal swapped orders.
+
+## How do I test a failed backfill in a development workspace?
+
+Use a clean directory containing only `databricks.yml`, `resources/` and `src/` from `reviewed/`. Give the bundle and job display names a unique prefix. Preserve resource keys and their references. Use a new, isolated Unity Catalog volume and copy only the four files under `fixtures/`. Serverless runs incur compute charges.
+
+1. Run `databricks bundle validate --strict -t dev` and inspect the resolved jobs. Check all four job names, the task keys and dependencies, the workspace path and the absence of active triggers. Deploy with `databricks bundle deploy -t dev` using the same development profile throughout.
+2. Run `databricks bundle run -t dev daily_orders --params "root=$VOLUME_ROOT,business_date=2026-12-02"`. Use an absolute `/Volumes/...` path. Save the outputs and the parent and child run IDs.
+3. In the isolated volume only, change the December 1 close record's date to December 2 while keeping its original count and cents. Run the parent for December 1. Wait for retries to finish. Require a wrong-date error in `wait_for_batch`, no child runs and no bronze, silver or gold files for December 1.
+4. Restore the original close. Run `databricks jobs repair-run "$FAILED_RUN_ID" --rerun-all-failed-tasks`. Verify each child received December 1. Download the volume contents into a fresh directory and compare with the local Airflow `baseline/` using `diff -r`. Also compare December 2 to its pre-repair snapshot. Keep the run evidence outside the bundle directory.
+5. Verify the deployment identity before running `databricks bundle destroy -t dev` from that temporary copy. Remove only the test volume and any empty schema created for the test.
 
 ## What must happen before cutover?
 

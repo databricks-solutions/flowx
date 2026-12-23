@@ -11,7 +11,15 @@ resources:
         - name: business_date
           default: ""
       tasks:
+        - task_key: wait_for_batch
+          notebook_task:
+            notebook_path: ../src/wait_for_batch.py
+            base_parameters:
+              root: "{{job.parameters.root}}"
+              business_date: "{{job.parameters.business_date}}"
         - task_key: ingest
+          depends_on:
+            - task_key: wait_for_batch
           run_job_task:
             job_id: ${resources.jobs.ingest_orders.id}
             job_parameters:

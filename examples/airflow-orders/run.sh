@@ -34,7 +34,7 @@ done
 cp -R orders/.work evidence
 run_flowx package --report "$work/orders/.work/translation_report.json" --output-dir "$work/orders"
 cp -R orders reviewed
-cp "$example/reviewed/resources/daily_orders.yml" reviewed/resources/
+cp -R "$example/reviewed/." reviewed/
 databricks bundle schema >schema.json
 "$runner" run --no-project --python 3.12 --with check-jsonschema check-jsonschema \
     --schemafile schema.json reviewed/databricks.yml reviewed/resources/*.yml
