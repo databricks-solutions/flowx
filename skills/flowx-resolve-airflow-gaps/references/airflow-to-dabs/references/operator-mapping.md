@@ -63,6 +63,42 @@ file that is itself an external contract; required UC connection + networking kn
 release state is acceptable — and for a **Private Preview** connector, **confirmed workspace
 enrollment/entitlement**, not just user acceptance. Full rules in `references/lakeflow-connect.md`.
 
+#### Target platform migration
+
+Source-aware classification assumes each external system stays where it is. Often the warehouse a DAG writes to is moving to Databricks at the same time as the orchestrator (dbt models already converted from Snowflake SQL to Databricks SQL are the usual sign). Ask once per external warehouse whether it is migrating, and route by the answer:
+
+| Answer | Writes into the warehouse | Reads from the warehouse | Its Airflow connection |
+|---|---|---|---|
+| Migrating | Write the mapped Unity Catalog table (`database.schema` → `catalog.schema` from a required mapping) | Read the migrated UC table | Dropped |
+| Staying | Connector or JDBC notebook writing to it | Federation over a foreign catalog, or a connector read | UC connection or secret |
+| Unknown | Manual review | Manual review | Recorded as unresolved |
+
+A custom operator that moves rows from a source system into the warehouse (query a database, append to a landing table) is then classified by its **source**: the destination is the UC landing table when the warehouse is migrating. Keep the source query in its own dialect when it still runs on the source engine:
+
+```python
+# Databricks notebook source
+from pyspark.sql import functions as F
+
+from sql_queries.navision.queries import service_object_query  # module copied into src/
+
+dbutils.widgets.text("landing_table", "")
+dbutils.widgets.text("jdbc_url_secret_key", "")
+
+source_query = service_object_query  # T-SQL, executed by SQL Server unchanged
+
+df = (
+    spark.read.format("jdbc")
+    .option("url", dbutils.secrets.get("navision", dbutils.widgets.get("jdbc_url_secret_key")))
+    .option("query", source_query)
+    .load()
+)
+df.withColumn("PROCESS_TIME", F.current_timestamp()).write.mode("append").saveAsTable(
+    dbutils.widgets.get("landing_table")
+)
+```
+
+The source's JDBC driver must be available on the task's compute; confirm it for serverless, or use Lakehouse Federation when the source is a supported federation source. Record what changes: values computed by the source engine (`GETDATE()`, `CURRENT_TIMESTAMP`) stay in the source server's time zone, while columns the operator added in Python (`PROCESS_TIME` from `pd.to_datetime("now")`) now come from the Databricks session time zone. Pandas type fixes the operator applied (integer columns with nulls) become Spark schema decisions. When the source is eligible and the operator's append semantics are not a downstream contract, offer Lakeflow Connect or federation as the alternative.
+
 ---
 
 ## Deferrable operators and sensors (any Airflow version)
@@ -136,6 +172,19 @@ target_path = dbutils.widgets.get("target_path")
 df = spark.read.table(source_table)
 df.write.format("delta").save(target_path)
 ```
+
+#### Imported callables and bound methods
+
+When `python_callable` is not a `def` in the DAG file, resolve it before generating the notebook:
+
+| Callable form | Generated notebook |
+|---|---|
+| Function imported from the DAG's codebase (`from scripts.load import run`) | Copy the module into `src/` (keep its package path) and call `run(**kwargs)`. |
+| Method on an object built at DAG-parse time (`DQ(ENV, "udp_dim_aircraft").check_all`) | Copy the class's module, construct the object in the notebook with the same arguments, and call the method. Arguments read from the Airflow host at parse time (`ENV = os.getenv(...)`) become task parameters bound to bundle variables, set per target. |
+| `functools.partial`, a lambda, or a factory result | Inline the bound arguments as `base_parameters` and call the underlying function. |
+| Module not among the provided files | Manual review. Name the module in `MIGRATION_NOTES.md` and ask for it; do not generate a notebook that guesses its behavior. |
+
+Running the object's constructor in the notebook moves its side effects (connections, config reads) from Airflow's parse time to task run time; record that in `MIGRATION_NOTES.md` when the constructor does more than store arguments.
 
 #### TaskFlow dependency extraction
 
@@ -270,7 +319,16 @@ Call `list_files_recursive(source_path)` inside every polling attempt, then appl
 
 **DABs task type:** `notebook_task` (general) or `spark_python_task` / `spark_jar_task` (if wrapping `spark-submit`)
 
-For general bash commands, wrap in a notebook using `subprocess.run()`. **If the `bash_command` contains a `spark-submit` invocation**, parse it and convert to a proper `spark_python_task` or `spark_jar_task` instead. See `references/hadoop-migration-guide.md` for spark-submit detection and YARN config cleanup.
+For general bash commands, wrap in a notebook using `subprocess.run()`. **If the `bash_command` contains a `spark-submit` invocation**, parse it and convert to a proper `spark_python_task` or `spark_jar_task` instead. See `references/hadoop-migration-guide.md` for spark-submit detection and YARN config cleanup. **If the command word of any segment is dbt** (bare `dbt`, a path ending in `/dbt`, or `$DBT_PATH`-style variable), it is a dbt workload; see the shell dbt rules in the dbt section below.
+
+Carry the operator's execution context into the notebook:
+
+| Airflow argument or reference | Databricks mapping |
+|---|---|
+| `cwd` | A bundle-relative working directory passed as a widget (`${workspace.file_path}/...`), or the synced directory that replaces the host path. An absolute host path (`/home/...`, `/opt/...`) is never copied as-is. |
+| `env` / `append_env` | Explicit `env=` for `subprocess.run`: start from `os.environ` when `append_env=True`, otherwise only the listed keys. Credential values come from `dbutils.secrets.get()`. |
+| `$VAR` / `${VAR}` in the command | Set the variable in the subprocess `env` from a bundle variable, job parameter, or secret; replace it with the Databricks equivalent (a dbt binary path becomes `dbt_task`); or flag it. An unset variable expands to an empty string and breaks the command at run time. |
+| `skip_on_exit_code` (default `99`) | Exit code that marked the Airflow task skipped. A notebook has no skipped state: set a task value and gate downstream tasks with a `condition_task`, or flag. |
 
 **Airflow:**
 
@@ -302,6 +360,29 @@ print(result.stdout)
 if result.returncode != 0:
     raise RuntimeError(f"Command failed: {result.stderr}")
 ```
+
+With a working directory and an environment variable (`cwd="/home/ec2-user/etl"`, `bash_command="$LOADER --full"`, where `LOADER` was set on the Airflow host), the notebook receives both explicitly:
+
+```python
+# Databricks notebook source
+import os
+import subprocess
+
+dbutils.widgets.text("workdir", "")
+dbutils.widgets.text("loader", "")
+
+result = subprocess.run(
+    ["bash", "-c", '"$LOADER" --full'],
+    cwd=dbutils.widgets.get("workdir"),
+    env={**os.environ, "LOADER": dbutils.widgets.get("loader")},
+    capture_output=True, text=True,
+)
+print(result.stdout)
+if result.returncode != 0:
+    raise RuntimeError(f"Command failed: {result.stderr}")
+```
+
+`workdir` and `loader` are `base_parameters` bound to bundle variables with no default; `MIGRATION_NOTES.md` records the host path and variable they replace.
 
 ---
 
@@ -407,7 +488,9 @@ submit_run = DatabricksSubmitRunOperator(
 
 **DABs task type:** `run_job_task`
 
-Map `job_id` directly. Map `notebook_params`, `python_params`, or `jar_params` to `job_parameters`. The deferrable variant maps identically.
+**During a hybrid cutover**, let Airflow own the schedule. Deploy the parent job on demand and use the [Databricks provider](https://docs.databricks.com/aws/en/jobs/how-to/use-airflow-with-jobs) to call it with a business date resolved once by the caller. Keep credentials in an Airflow connection. Wait for completion and verify that a failed Jobs task fails the Airflow task before retiring the original DAG. When using an idempotency token, keep it stable across retries of the same submission and unique across intentional replays. The Jobs limit is 64 characters. Reusing a token can return the earlier failed run. Decide explicitly between repairing it and starting a new run.
+
+**When retiring the caller**, map the deployed job ID in the target workspace and explicitly pass the target's named string parameters. Use the bundle resource ID reference when both jobs are in the same bundle. Verify the connection and run identity before reusing an existing numeric ID. The native Run Job task waits for completion. Review `wait_for_termination=False`, `repair_run`, cancellation, XCom consumers and idempotency settings separately. A deferrable operator can still wait for completion.
 
 **Airflow:**
 
@@ -415,7 +498,8 @@ Map `job_id` directly. Map `notebook_params`, `python_params`, or `jar_params` t
 trigger_job = DatabricksRunNowOperator(
     task_id="trigger_downstream",
     job_id=12345,
-    notebook_params={"env": "prod", "date": "{{ ds }}"},
+    job_parameters={"business_date": "{{ params.business_date }}", "run_full_validation": "true"},
+    wait_for_termination=True,
 )
 ```
 
@@ -426,9 +510,11 @@ trigger_job = DatabricksRunNowOperator(
   run_job_task:
     job_id: 12345
     job_parameters:
-      env: "prod"
-      date: "{{job.parameters.run_date}}"
+      business_date: "{{job.parameters.business_date}}"
+      run_full_validation: "true"
 ```
+
+Declare `business_date` on the caller. Inspect the [installed provider](https://airflow.apache.org/docs/apache-airflow-providers-databricks/stable/_api/airflow/providers/databricks/operators/databricks/index.html) before inferring defaults. Version 7.26.0 can forward DAG parameters when `job_parameters` is missing or empty. Avoid mixing job-level parameters with legacy fields. Map legacy `notebook_params` only after checking the child accepts those names. Positional `python_params` and `jar_params` require an explicit mapping to the child's ordered arguments. Preserve the invocation for review until that contract is known.
 
 ---
 
@@ -767,6 +853,7 @@ Factory mode changes the bundle toolchain: it adds a PyDABs `python:` block, a `
 | `dbt test` | `test` |
 | `dbt build` | `model`, `seed`, `snapshot`, `test` |
 | `deps`/`docs` only | not factory-eligible — use the single-`dbt_task` fallback |
+| `run-operation <macro>` | none — a macro is not a manifest node. Interleaved with node commands or ordered relative to specific nodes: not factory-eligible, use `dbt_task`. Only before or only after the whole node workload: a `dbt_task` before or after the factory `run_job_task` hop. |
 | Multiple commands | union of the above |
 
 databricks-dbt-factory addresses each node with an intersected selector — its `fqn:` plus `package:`, `file:`, `resource_type:` and (for generic tests) `test_name:` terms, comma-joined as dbt's AND — emits one task per dbt test (including unit tests), and derives readable task keys (`<resource>_<type>`, e.g. `orders_model`/`countries_seed`; bundled tests keyed `<resource>_test`) that are guaranteed unique and ≤100 chars. The factory validates every selector against dbt's own grammar and refuses to emit one it cannot address exactly. The glue post-processes the output: it prunes `depends_on` references to omitted node types (the factory emits dangling dependencies when a node type has no factory), confirms the emitted task keys are unique, and fails closed above the 1,000-task per-job limit. The runner rejects any dbt command carrying its own `--vars` (both `--vars <yaml>` and `--vars=<yaml>`) — vars must use the canonical `dbt_vars.json`/`dbt_vars` channel.
@@ -832,7 +919,65 @@ environments:
         - "dbt-databricks>=1.0.0,<2.0.0"
 ```
 
-Also treat `BashOperator`/`SSHOperator` commands matching `dbt (deps|seed|snapshot|run|test|build)` as dbt workloads subject to this decision point.
+#### Shell dbt (`BashOperator` / `SSHOperator`)
+
+Treat a shell task as a dbt workload when the command word of any segment (split on `&&`, `;`, `|`, newlines) is dbt: a bare `dbt`, a path ending in `/dbt`, or a variable reference such as `$DBT_PATH` or `${DBT_BIN}`, followed by a dbt subcommand (`deps`, `seed`, `snapshot`, `run`, `test`, `build`, `run-operation`, `source freshness`, `compile`, `docs`). Resolve commands assigned to module-level variables before matching. The project directory is `--project-dir` when given, else the operator's `cwd`, else a preceding `cd`. Copy the project into the bundle and point `project_directory` at its bundle-relative path; the host path itself is never copied.
+
+**Airflow** (a snapshot → run → two macros chain, the dbt binary set on the Airflow host):
+
+```python
+run_dbt_snapshot_task = BashOperator(
+    task_id="run_dbt_snapshot_task",
+    bash_command="$DBT_PATH snapshot --select snp_dim_aircraft.sql",
+    cwd="/home/ec2-user/airflow/intelsat_ca",
+)
+run_dbt_aircraft_task = BashOperator(
+    task_id="run_dbt_aircraft_task",
+    bash_command="$DBT_PATH run --select dim_aircraft.sql",
+    cwd="/home/ec2-user/airflow/intelsat_ca",
+)
+update_statuses = BashOperator(
+    task_id="run_dbt_dim_aircraft_update_status_columns",
+    bash_command="$DBT_PATH run-operation update_dim_aircraft_statuses",
+    cwd="/home/ec2-user/airflow/intelsat_ca",
+)
+run_dbt_snapshot_task >> run_dbt_aircraft_task >> update_statuses
+```
+
+The tasks select specific nodes and interleave `run-operation` macros, so factory mode does not apply. Each Airflow task becomes its own `dbt_task`, keeping its retry boundary; `$DBT_PATH` and the host `cwd` are dropped because `dbt_task` supplies dbt and syncs the project. Here the project was provided and copied into the bundle at `intelsat_ca/`; when it is not provided, `project_directory` is a required bundle variable instead:
+
+```yaml
+- task_key: run_dbt_snapshot_task
+  environment_key: dbt_env
+  dbt_task:
+    commands:
+      - "dbt deps"
+      - "dbt snapshot --select snp_dim_aircraft.sql"
+    project_directory: ../intelsat_ca
+    warehouse_id: ${var.warehouse_id}
+- task_key: run_dbt_aircraft_task
+  depends_on:
+    - task_key: run_dbt_snapshot_task
+  environment_key: dbt_env
+  dbt_task:
+    commands:
+      - "dbt deps"
+      - "dbt run --select dim_aircraft.sql"
+    project_directory: ../intelsat_ca
+    warehouse_id: ${var.warehouse_id}
+- task_key: run_dbt_dim_aircraft_update_status_columns
+  depends_on:
+    - task_key: run_dbt_aircraft_task
+  environment_key: dbt_env
+  dbt_task:
+    commands:
+      - "dbt deps"
+      - "dbt run-operation update_dim_aircraft_statuses"
+    project_directory: ../intelsat_ca
+    warehouse_id: ${var.warehouse_id}
+```
+
+Keep `dbt deps` only when the project declares packages. Merging the chain into one `dbt_task` with an ordered `commands` list is valid but collapses the retry envelopes; record that in `MIGRATION_NOTES.md`. Environment variables the dbt project itself reads (`env_var()` in `profiles.yml` or models) are host environment references: map them to the `dbt_task` environment or to secrets, or flag them.
 
 ---
 
@@ -1263,8 +1408,8 @@ tasks:
 
 - **Concurrency + queueing.** Set the parent `for_each_task.concurrency`, raise the child job's
   `max_concurrent_runs` to at least that value, and set `queue: { enabled: true }` on the child
-  job — bundle/API jobs do **not** inherit the UI's default-on queueing, so without it excess
-  iterations are skipped rather than queued. Size `max_concurrent_runs` for overlapping parent
+  job. Check the deployed queue setting to avoid skipped iterations at capacity.
+  Size `max_concurrent_runs` for overlapping parent
   runs too (K parent runs × N iterations).
 - **Run Job nesting ≤ 3 levels.** `for_each → run_job → child` uses one level; if the child itself
   calls Run Job, verify total depth stays within 3.
@@ -1716,7 +1861,7 @@ with a note is the faithful mapping.
 
 ## Tier 3: Sensor to Trigger Mappings
 
-Airflow sensors that wait for external conditions map to DABs job-level triggers.
+Preserve scheduled and mid-run waits. The trigger examples below are event-driven alternatives subject to the checks in `references/schedule-trigger-mapping.md`.
 
 ---
 
@@ -1887,7 +2032,7 @@ trigger:
 
 **DABs equivalent:** job-level `trigger.file_arrival`
 
-The sensor's bucket/key path maps to a Unity Catalog external location or volume URL.
+For an approved redesign, monitor the parent directory of a Unity Catalog external location or volume and enforce the business date and filename predicate during ingestion. Keep the task for cron-then-wait or exact-key checks.
 
 **Airflow:**
 
@@ -1896,6 +2041,7 @@ wait_for_file = S3KeySensor(
     task_id="wait_for_upload",
     bucket_name="data-landing",
     bucket_key="incoming/{{ ds }}/*.csv",
+    wildcard_match=True,
     poke_interval=60,
     timeout=3600,
 )
@@ -1928,7 +2074,9 @@ Apply the complete file-arrival contract from `references/schedule-trigger-mappi
 
 **DABs equivalent:** `depends_on` (same job), `run_job_task` (cross-job), or `trigger.table_update`
 
-**Same job:** use `depends_on` on the task key.
+Check the logical run, offset, task state and failure policy. A job completion or table update alone cannot correlate business dates.
+
+**Same job:** use `depends_on` on the task key when both tasks belong to the same logical run.
 **Cross-job, table-driven:** use `trigger.table_update` to fire when a table is updated by the upstream job.
 **Cross-job, explicit:** use `run_job_task` in the upstream job to chain them.
 
@@ -1957,7 +2105,7 @@ resources:
 
 **DABs equivalent:** `trigger.table_update` or `notebook_task` with polling logic.
 
-If the SQL checks for table row existence or freshness, convert to a `trigger.table_update`. If the SQL checks an arbitrary condition, wrap it in a `notebook_task`.
+A table update does not prove row existence or freshness. Preserve the first-cell predicate, empty-result behavior and failure checks in a polling task. Use a trigger only when its event alone is sufficient.
 
 ---
 
@@ -1983,7 +2131,7 @@ These operators have no direct DABs equivalent. Flag them in `MIGRATION_NOTES.md
 
 | Airflow Operator | Suggested Fallback | Notes |
 |---|---|---|
-| Custom `BaseOperator` subclass | `notebook_task` | Extract operator logic into a notebook. Review `execute()` method. |
+| Custom `BaseOperator` subclass | Route by what `execute()` does; else `notebook_task` | Resolve the import and read `execute()`; it is the operator's real contract. Record the connections, target tables, write mode, and added columns it hardcodes, even when they ignore constructor arguments (an operator that takes `snowflake_connection=` but calls `BaseHook.get_connection("snowflake_connection")`). Then apply source-aware classification to that behavior: a query-and-append from a remote database is an ingestion task, not opaque Python. Source module not provided: manual review, naming the module. |
 | `HttpSensor` / `SimpleHttpOperator` | `notebook_task` wrapping `requests` | Use a notebook with the `requests` library for HTTP calls. |
 | `LivyOperator` | `spark_python_task` or `notebook_task` | Livy is unnecessary on Databricks; submit Spark code directly. See `hadoop-migration-guide.md`. |
 | `SqoopOperator` (import) | Lakeflow Connect pipeline | Managed RDBMS-to-lakehouse ingestion. A cursor `--incremental` (`append`/`lastmodified`) maps to **query-based** ingestion, NOT CDC; reserve CDC for a true log-based source. Not a DABs task -- create a pipeline resource. See `hadoop-migration-guide.md`. |

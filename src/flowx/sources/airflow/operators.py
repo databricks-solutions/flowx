@@ -6,8 +6,8 @@ subclass the flowx bundler can render (``notebook_task`` / ``spark_python_task``
 
 Structural operators (Dummy/Empty) are dropped by the loader with dependency rewiring. Time
 sensors remain explicit placeholders because a job schedule cannot preserve their per-run wait
-semantics. A file or table sensor at the DAG root with no schedule lifts to a job-level ``file_arrival`` /
-``table_update`` trigger; otherwise (mid-DAG, or under a schedule) it is retained as a polling
+semantics. A simple gate covering the entire graph can become a paused file arrival or table update
+trigger. A scheduled or mid-DAG sensor stays in the graph as a polling
 notebook task via :func:`_build_file_sensor` / :func:`_build_table_sensor`. Operators with no
 deterministic mapping become a PlaceholderActivity carrying guidance.
 """
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import json as _json
+import math
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -132,6 +133,7 @@ class OperatorContext:
 
     Attributes:
         task_id: The Airflow task_id.
+        has_dag_parameters: Whether the DAG may forward parameters to a called job.
         task_key: Sanitized Databricks task key.
         operator: Operator class name (e.g. ``KubernetesPodOperator``).
         kwargs: The operator call's keyword arguments as AST nodes.
@@ -156,6 +158,7 @@ class OperatorContext:
     functions: dict[str, ast.FunctionDef]
     source: str
     call_source: str = ""
+    has_dag_parameters: bool = False
     default_args: dict[str, ast.expr] = field(default_factory=dict)
     template_search_paths: tuple[Path, ...] = ()
     consumed_arguments: set[str] = field(default_factory=set)
@@ -218,16 +221,39 @@ _DEFAULT_POKE_INTERVAL = 60
 _DEFAULT_SENSOR_TIMEOUT = 604800
 
 
-def _poke_settings(kwargs: dict[str, ast.expr]) -> tuple[int, int]:
-    """Reads ``poke_interval`` / ``timeout`` (seconds) from a sensor's kwargs, with Airflow defaults."""
-    interval = literal_value(kwargs.get("poke_interval"))
-    timeout = literal_value(kwargs.get("timeout"))
-    poke = int(interval) if isinstance(interval, (int, float)) and interval > 0 else _DEFAULT_POKE_INTERVAL
-    limit = int(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else _DEFAULT_SENSOR_TIMEOUT
-    return poke, limit
+def _sensor_seconds(node: ast.expr | None, default: int) -> int | float | None:
+    """Resolves positive sensor durations without executing DAG code."""
+    if node is None:
+        return default
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        left = literal_value(node.left)
+        right = literal_value(node.right)
+        if type(left) is int and type(right) is int and left > 0 and right > 0:
+            return left * right
+        return None
+    value = literal_value(node)
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value > 0:
+        return value
+    return templating.timedelta_seconds(node)
 
 
-def _poll_body(operator: str, check_expr: str, description: str, poke: int, timeout: int) -> str:
+def _poke_settings(ctx: OperatorContext) -> tuple[int | float, int | float] | PlaceholderActivity:
+    """Uses defaults only for omitted durations and flags unresolved waits for review."""
+    arguments = ctx.default_args | ctx.kwargs
+    inherited = {"soft_fail", "silent_fail", "never_fail", "exponential_backoff", "mode", "deferrable"}
+    unsupported = sorted(inherited.intersection(ctx.default_args).difference(ctx.kwargs))
+    if unsupported:
+        return _placeholder(ctx, f"Preserve inherited sensor settings explicitly: {', '.join(unsupported)}.")
+    interval = _sensor_seconds(arguments.get("poke_interval"), _DEFAULT_POKE_INTERVAL)
+    timeout = _sensor_seconds(arguments.get("timeout"), _DEFAULT_SENSOR_TIMEOUT)
+    if interval is None or timeout is None:
+        return _placeholder(ctx, "Resolve the sensor poke_interval and timeout to positive durations before migration.")
+    return interval, timeout
+
+
+def _poll_body(operator: str, check_expr: str, description: str, poke: int | float, timeout: int | float) -> str:
     """The polling loop for a retained sensor (no notebook header / imports; callers add those).
 
     ``check_expr`` is a Python expression (evaluated each poke) that returns truthy when the
@@ -243,20 +269,33 @@ def _poll_body(operator: str, check_expr: str, description: str, poke: int, time
         + f"    return {check_expr}\n\n"
         + "deadline = time.monotonic() + TIMEOUT\n"
         + "while not _condition_met():\n"
-        + "    if time.monotonic() >= deadline:\n"
+        + "    remaining = deadline - time.monotonic()\n"
+        + "    if remaining <= 0:\n"
         + '        raise TimeoutError(f"Sensor timed out after {TIMEOUT}s waiting for: {DESCRIPTION}")\n'
-        + "    time.sleep(POKE_INTERVAL)\n"
+        + "    time.sleep(min(POKE_INTERVAL, remaining))\n"
         + 'print(f"Condition met: {DESCRIPTION}")\n'
     )
 
 
 def file_sensor_path(kwargs: dict[str, ast.expr]) -> str | None:
+    """Returns a concrete path suitable for a literal listing, never a glob or template."""
+    path = _storage_path(kwargs)
+    if not path or not path.startswith(("s3://", "gs://", "abfss://", "/Volumes/")):
+        return None
+    if any(character in path for character in "*?[]{}"):
+        return None
+    return path
+
+
+def _storage_path(kwargs: dict[str, ast.expr]) -> str | None:
     """Best-effort literal storage path a file sensor waits on (S3/GCS/File/HDFS)."""
     bucket_key = literal_str(kwargs.get("bucket_key"))
     bucket_name = literal_str(kwargs.get("bucket_name"))
     if bucket_key is not None:
-        if "://" in bucket_key or bucket_name is None:
-            return bucket_key
+        if "://" in bucket_key:
+            return bucket_key if "bucket_name" not in kwargs else None
+        if not bucket_name:
+            return None
         return f"s3://{bucket_name}/{bucket_key.lstrip('/')}"
     obj = literal_str(kwargs.get("object"))
     bucket = literal_str(kwargs.get("bucket"))
@@ -271,18 +310,28 @@ def _build_file_sensor(ctx: OperatorContext) -> Activity:
     if path is None:
         return _placeholder(
             ctx,
-            f"{ctx.operator} path is not a string literal; implement the wait (poll dbutils.fs.ls "
-            "for the awaited object) manually, or lift it to a file_arrival trigger if it gates the DAG.",
+            f"{ctx.operator} requires a volume or cloud path. Preserve the business date, wildcard filter "
+            "and wait deadline explicitly. A file arrival trigger watches a directory recursively.",
         )
-    poke, timeout = _poke_settings(ctx.kwargs)
+    settings = _poke_settings(ctx)
+    if isinstance(settings, PlaceholderActivity):
+        return settings
+    poke, timeout = settings
     header = _notebook_header(ctx.task_id, ctx.operator) + (
         "import time\n\n"
         "def _path_exists(path):\n"
         "    try:\n"
-        "        dbutils.fs.ls(path)\n"
-        "        return True\n"
-        "    except Exception:\n"
-        "        return False\n\n"
+        "        entries = dbutils.fs.ls(path)\n"
+        "    except FileNotFoundError:\n"
+        "        return False\n"
+        "    except Exception as error:\n"
+        "        if 'FileNotFoundException' in str(error) or 'PATH_NOT_FOUND' in str(error):\n"
+        "            return False\n"
+        "        raise\n"
+        "    if path.endswith('/'):\n"
+        "        return bool(entries)\n"
+        "    return any(entry.isFile() and entry.path.removeprefix('dbfs:') == path.removeprefix('dbfs:')"
+        " for entry in entries)\n\n"
     )
     loop = _poll_body(ctx.operator, f"_path_exists({path!r})", f"file at {path}", poke, timeout)
     return NotebookActivity(
@@ -295,12 +344,15 @@ def _build_file_sensor(ctx: OperatorContext) -> Activity:
 
 def _build_table_sensor(ctx: OperatorContext) -> Activity:
     """A retained table/SQL sensor -> a notebook that polls a spark.sql condition."""
-    poke, timeout = _poke_settings(ctx.kwargs)
+    settings = _poke_settings(ctx)
+    if isinstance(settings, PlaceholderActivity):
+        return settings
+    poke, timeout = settings
     sql = literal_str(ctx.kwargs.get("sql"))
     table_name = literal_str(ctx.kwargs.get("table_name"))
+    if "sql" in ctx.kwargs and sql is None and table_name is not None:
+        return _placeholder(ctx, "Resolve the SQL readiness predicate. Table existence is insufficient.")
     if sql is not None:
-        # SqlSensor semantics: run the query, take the first row; ready unless there are no rows or
-        # the first cell is falsy (0 / "0" / "" / None), matching Airflow's default success criteria.
         check = "_sql_sensor_ready(SENSOR_SQL)"
         header = (
             _notebook_header(ctx.task_id, ctx.operator)
@@ -310,8 +362,7 @@ def _build_table_sensor(ctx: OperatorContext) -> Activity:
             + "    rows = spark.sql(query).take(1)\n"
             + "    if not rows:\n"
             + "        return False\n"
-            + "    first = rows[0][0]\n"
-            + '    return first not in (0, "0", "", None, False)\n\n'
+            + "    return bool(rows[0][0])\n\n"
         )
         desc = "SQL sensor condition"
     elif table_name is not None:
@@ -346,9 +397,9 @@ def _build_external_task_sensor(ctx: OperatorContext) -> Activity:
     target = f" task '{external_task}'" if external_task else ""
     return _placeholder(
         ctx,
-        f"ExternalTaskSensor waits for the matching logical run of DAG '{external_dag}'{target}. Databricks has "
-        "no cross-job task dependency primitive; translate this to upstream run_job_task orchestration, a table "
-        "update trigger, or a logical-time-aware polling implementation.",
+        f"ExternalTaskSensor waits for the matching logical run of DAG '{external_dag}'{target}. "
+        "Job completion and table update triggers do not match business dates. Pass the date through a "
+        "parent run_job_task and verify a matching close record, or poll the specific upstream run.",
     )
 
 
@@ -367,7 +418,10 @@ def _build_http_sensor(ctx: OperatorContext) -> Activity:
             f"{ctx.operator} endpoint '{endpoint}' depends on http_conn_id for its base URL; map the Airflow "
             "connection to a complete URL before generating a polling task.",
         )
-    poke, timeout = _poke_settings(ctx.kwargs)
+    settings = _poke_settings(ctx)
+    if isinstance(settings, PlaceholderActivity):
+        return settings
+    poke, timeout = settings
     header = _notebook_header(ctx.task_id, ctx.operator) + (
         "import time\n\n"
         "import requests\n\n"
@@ -402,7 +456,10 @@ def _build_python_sensor(ctx: OperatorContext) -> Activity:
             f"Airflow {ctx.operator} {reason}. flowx has no Airflow runtime to supply it; implement "
             "the poll condition manually.",
         )
-    poke, timeout = _poke_settings(ctx.kwargs)
+    settings = _poke_settings(ctx)
+    if isinstance(settings, PlaceholderActivity):
+        return settings
+    poke, timeout = settings
     # Emit the callable's def + deps, then poll its return value (no eager one-shot invocation).
     prelude = callable_notebook.render_definitions(func, ctx.source, note=ctx.operator)
     loop = _poll_body(ctx.operator, f"{func.name}()", f"{func.name}() condition", poke, timeout)
@@ -422,7 +479,10 @@ def _build_datetime_sensor(ctx: OperatorContext) -> Activity:
             ctx,
             f"{ctx.operator} target_time is not a string literal; implement the wait-until manually.",
         )
-    _poke, timeout = _poke_settings(ctx.kwargs)
+    settings = _poke_settings(ctx)
+    if isinstance(settings, PlaceholderActivity):
+        return settings
+    _poke, timeout = settings
     header = _notebook_header(ctx.task_id, ctx.operator) + (
         "import time\n"
         "from datetime import datetime, timezone\n\n"
@@ -925,18 +985,32 @@ def _build_databricks_notebook(ctx: OperatorContext) -> Activity:
 
 
 def _build_run_now(ctx: OperatorContext) -> Activity:
+    """Maps a synchronous call with an explicit job ID and named string parameters."""
     job_id = literal_value(ctx.kwargs.get("job_id"))
-    params = (
-        literal_value(ctx.kwargs.get("notebook_params"))
-        or literal_value(ctx.kwargs.get("python_params"))
-        or literal_value(ctx.kwargs.get("jar_params"))
-    )
+    if not re.fullmatch(r"[1-9][0-9]*", str(job_id)):
+        return _placeholder(ctx, "Resolve the numeric ID of the existing Databricks job before chaining it.")
+    arguments = ctx.default_args | ctx.kwargs
+    if "wait_for_termination" in arguments and literal_value(arguments["wait_for_termination"]) is not True:
+        return _placeholder(ctx, "Run Job waits for completion. Review the caller's asynchronous submission policy.")
+    if "job_parameters" in arguments and "notebook_params" in arguments:
+        return _placeholder(ctx, "Choose one parameter source for the target job.")
+    parameters = None
+    parameter_node = arguments.get("job_parameters") or arguments.get("notebook_params")
+    if parameter_node is not None:
+        parameters = literal_value(parameter_node)
+        if not isinstance(parameters, dict) or not all(
+            isinstance(key, str) and key and isinstance(value, str) for key, value in parameters.items()
+        ):
+            return _placeholder(ctx, "Resolve the job parameters to a static mapping of names to strings.")
+    if not parameters and ctx.has_dag_parameters and "notebook_params" not in arguments:
+        if literal_value(arguments.get("forward_dag_params")) is not False:
+            return _placeholder(ctx, "Check implicit DAG parameter forwarding in the source provider version.")
     return RunJobActivity(
         name=ctx.task_id,
         task_key=ctx.task_key,
         job_name=ctx.task_key,
-        existing_job_id=str(job_id) if job_id is not None else None,
-        job_parameters={k: str(v) for k, v in params.items()} if isinstance(params, dict) else None,
+        existing_job_id=str(job_id),
+        job_parameters=parameters,
     )
 
 
@@ -1132,6 +1206,9 @@ def build_placeholder_with_comment(ctx: OperatorContext, comment: str) -> Placeh
     return _placeholder(ctx, comment)
 
 
+_RUN_NOW_KWARGS = frozenset(
+    {"job_id", "job_parameters", "notebook_params", "wait_for_termination", "forward_dag_params"}
+)
 _OPERATOR_CONSUMED_KWARGS: dict[str, frozenset[str]] = {
     "PythonOperator": frozenset({"python_callable", "op_args", "op_kwargs"}),
     "BranchPythonOperator": frozenset({"python_callable", "op_args", "op_kwargs"}),
@@ -1143,8 +1220,8 @@ _OPERATOR_CONSUMED_KWARGS: dict[str, frozenset[str]] = {
     "SparkSubmitOperator": frozenset({"application", "java_class", "application_args"}),
     "DatabricksSubmitRunOperator": frozenset({"json"}),
     "DatabricksSubmitRunDeferrableOperator": frozenset({"json"}),
-    "DatabricksRunNowOperator": frozenset({"job_id", "notebook_params", "python_params", "jar_params"}),
-    "DatabricksRunNowDeferrableOperator": frozenset({"job_id", "notebook_params", "python_params", "jar_params"}),
+    "DatabricksRunNowOperator": _RUN_NOW_KWARGS,
+    "DatabricksRunNowDeferrableOperator": _RUN_NOW_KWARGS,
     "DatabricksNotebookOperator": frozenset({"notebook_path", "notebook_params"}),
     "DatabricksSqlOperator": frozenset({"sql"}),
     "DatabricksSQLStatementsOperator": frozenset({"sql"}),

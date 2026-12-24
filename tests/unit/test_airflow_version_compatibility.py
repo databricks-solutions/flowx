@@ -81,7 +81,7 @@ def test_airflow_3_asset_schedules_with_uc_metadata_become_table_triggers(
         "kind": "table_update",
         "table_names": ["main.raw.orders", "main.raw.customers"],
         "condition": condition,
-        "pause_status": "UNPAUSED",
+        "pause_status": "PAUSED",
     }
     assert any(item["code"] == "asset_schedule_lowered" for item in pipeline.audit["transformations"])
 

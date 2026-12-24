@@ -1,0 +1,5 @@
+[
+  {"order_id": "A", "business_date": "2026-12-01", "cents": 1250},
+  {"order_id": "B", "business_date": "2026-12-01", "cents": 750},
+  {"order_id": "B", "business_date": "2026-12-01", "cents": 750}
+]

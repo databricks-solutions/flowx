@@ -93,10 +93,41 @@ def test_manual_dag_with_a_start_date_has_no_schedule(tmp_path: Path) -> None:
     assert pipeline.reconciliation_status == "verified"
 
 
-def test_verified_job_keeps_its_schedule_active(tmp_path: Path) -> None:
+def test_verified_job_waits_for_cutover(tmp_path: Path) -> None:
     pipeline = _load(tmp_path, ", start_date=pendulum.datetime(2024, 1, 1, tz='UTC')")
 
     assert pipeline.reconciliation_status == "verified"
+    assert pipeline.schedule["pause_status"] == "PAUSED"
+    assert _transformation(pipeline, "schedule_paused_until_migration_completes") is not None
+    assert _job(tmp_path, pipeline)["schedule"]["pause_status"] == "PAUSED"
+    setup = (tmp_path / "bundle" / "SETUP.md").read_text()
+    assert "Plan the Airflow cutover" in setup
+    assert "flowx_deployment_root" in setup
+    config = yaml.safe_load((tmp_path / "bundle" / "databricks.yml").read_text())
+    assert "default" not in config["variables"]["flowx_deployment_root"]
+    assert "flowx_deployment_root" in config["targets"]["dev"]["variables"]
+    for target in ("staging", "prod"):
+        assert config["targets"][target]["workspace"]["root_path"] == (
+            "${var.flowx_deployment_root}/${bundle.name}/${bundle.target}"
+        )
+    assert "first unpublished batch" in setup
+
+
+@pytest.mark.parametrize(
+    ("schedule", "field"),
+    [
+        ({"kind": "schedule", "quartz_cron_expression": "0 0 1 * * ?", "timezone_id": "UTC"}, "schedule"),
+        ({"kind": "periodic", "interval": 2, "unit": "DAYS"}, "trigger"),
+        ({"kind": "file_arrival", "url": "/Volumes/main/raw/incoming/"}, "trigger"),
+        ({"kind": "table_update", "table_names": ["main.raw.orders"], "condition": "ANY_UPDATED"}, "trigger"),
+        ({"kind": "continuous"}, "continuous"),
+    ],
+)
+def test_repackaging_an_active_airflow_report_starts_paused(tmp_path: Path, schedule: dict, field: str) -> None:
+    pipeline = _load(tmp_path, "")
+    pipeline.schedule = {**schedule, "pause_status": "UNPAUSED"}
+    job = _job(tmp_path, pipeline)
+    assert job[field]["pause_status"] == "PAUSED"
     assert pipeline.schedule["pause_status"] == "UNPAUSED"
 
 
@@ -252,7 +283,7 @@ def _job(tmp_path: Path, pipeline: Pipeline) -> dict:
         "None",
     ],
 )
-def test_queueing_follows_whether_the_job_is_scheduled(tmp_path: Path, schedule: str) -> None:
+def test_queueing_covers_scheduled_and_on_demand_jobs(tmp_path: Path, schedule: str) -> None:
     dag_path = tmp_path / "dag.py"
     dag_path.write_text(
         "from datetime import timedelta\n"
@@ -265,7 +296,9 @@ def test_queueing_follows_whether_the_job_is_scheduled(tmp_path: Path, schedule:
 
     job = _job(tmp_path, load_airflow_dag(dag_path))
 
-    assert job.get("queue") == ({"enabled": True} if schedule != "None" else None)
+    assert job["queue"] == {"enabled": True}
+    if schedule == "None":
+        assert not {"trigger", "schedule", "continuous"}.intersection(job)
 
 
 def test_file_arrival_trigger_queues_runs(tmp_path: Path) -> None:
@@ -284,3 +317,71 @@ def test_file_arrival_trigger_queues_runs(tmp_path: Path) -> None:
 
     assert pipeline.schedule["kind"] == "file_arrival"
     assert _job(tmp_path, pipeline)["queue"] == {"enabled": True}
+
+
+@pytest.mark.parametrize("operator", ["DatabricksRunNowOperator", "DatabricksRunNowDeferrableOperator"])
+def test_run_now_keeps_named_parameters_through_packaging(tmp_path: Path, operator: str) -> None:
+    pipeline = _load(
+        tmp_path,
+        ", params={'business_date': '', 'run_full_validation': 'true'}",
+        imports=f"from airflow.providers.databricks.operators.databricks import {operator}\n",
+        task=(
+            f"{operator}(task_id='run_orders', job_id=1234, wait_for_termination=True, "
+            "job_parameters={'business_date': '{{ params.business_date }}', "
+            "'run_full_validation': '{{ params.run_full_validation }}'})"
+        ),
+    )
+    job = _job(tmp_path, pipeline)
+    bundle = yaml.safe_load((tmp_path / "bundle" / "databricks.yml").read_text())
+    assert "sync" not in bundle
+    (task,) = job["tasks"]
+    assert task["run_job_task"] == {
+        "job_id": "1234",
+        "job_parameters": {
+            "business_date": "{{job.parameters.business_date}}",
+            "run_full_validation": "{{job.parameters.run_full_validation}}",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "job_id=lookup_id()",
+        "job_id=1234, job_parameters=load_parameters()",
+        "job_id=1234, job_parameters={'day': choose()}",
+        "job_id=1234, job_parameters={'config': {'nested': 1}}",
+        "job_id=1234, job_parameters={'a': 'b'}, notebook_params={'c': 'd'}",
+        "job_id=1234, python_params=['date', '2026-12-01']",
+        "job_id=1234, jar_params=['a']",
+        "job_id=1234, wait_for_termination=False",
+        "job_id=1234, idempotency_token='batch-1'",
+    ],
+)
+def test_run_now_preserves_unrepresented_calls_for_review(tmp_path: Path, arguments: str) -> None:
+    pipeline = _load(
+        tmp_path,
+        "",
+        imports="from airflow.providers.databricks.operators.databricks import DatabricksRunNowOperator\n",
+        task=f"DatabricksRunNowOperator(task_id='run_orders', {arguments})",
+    )
+    (task,) = pipeline.tasks
+    assert isinstance(task, PlaceholderActivity)
+    assert arguments in task.raw_definition["source"]
+    assert pipeline.schedule["pause_status"] == "PAUSED"
+
+
+@pytest.mark.parametrize("forwarding", ["", ", forward_dag_params=True", ", forward_dag_params=False"])
+def test_run_now_requires_review_for_implicit_dag_parameter_forwarding(tmp_path: Path, forwarding: str) -> None:
+    pipeline = _load(
+        tmp_path,
+        ", params={'business_date': '2026-12-01'}",
+        imports="from airflow.providers.databricks.operators.databricks import DatabricksRunNowOperator\n",
+        task=f"DatabricksRunNowOperator(task_id='orders', job_id=1234{forwarding})",
+    )
+    (task,) = pipeline.tasks
+    if forwarding.endswith("False"):
+        assert _job(tmp_path, pipeline)["tasks"][0]["run_job_task"] == {"job_id": "1234"}
+    else:
+        assert isinstance(task, PlaceholderActivity)
+        assert "forwarding" in task.comment

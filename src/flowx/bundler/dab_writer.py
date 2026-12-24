@@ -666,6 +666,7 @@ def write_bundle_group(
         all_cluster_hints.extend(workflow.cluster_hints)
     databricks_yml_path = output_dir / "databricks.yml"
     inferred_spark_version, inferred_node_type_id = _cluster_hint_consensus(all_cluster_hints)
+    airflow_bundle = all(item.source == "airflow" for item in workflows)
     databricks_yml_dict = _build_databricks_yml(
         effective_name,
         catalog,
@@ -673,9 +674,11 @@ def write_bundle_group(
         spark_version=inferred_spark_version,
         node_type_id=inferred_node_type_id,
         include_cluster_variables=bundle_uses_classic_cluster,
-        require_cluster_variables=workflow.source == "airflow",
+        airflow_bundle=airflow_bundle,
         extra_variables=extra_variable_declarations,
         pydabs_resources=pydabs_resource_entries,
+        include_sources=not airflow_bundle
+        or any(not _is_bundle_root_artifact(file) for file in _bundle_files(workflows, catalog, schema)),
     )
     databricks_yml_path.write_text(
         yaml.dump(
@@ -848,6 +851,9 @@ def write_bundle_group(
         hoisted_global_variables=hoisted_global_union,
         pydabs_dbt_factories=pydabs_dbt_factory_configs,
         airflow_backfills=airflow_backfill_configs,
+        airflow_schedules=[
+            workflow.name for workflow in workflows if workflow.source == "airflow" and workflow.schedule
+        ],
         skipped_pipelines=list(skipped_pipelines or []),
         left_out_dags=list(left_out_dags or []),
         required_variables={
@@ -858,7 +864,9 @@ def write_bundle_group(
         synthetic_default_parameters=list(_synthetic_default_parameters),
     )
     setup_path = output_dir / "SETUP.md"
-    setup_path.write_text(render_setup_md(prereqs, bundle_name=effective_name), encoding="utf-8")
+    setup_path.write_text(
+        render_setup_md(prereqs, bundle_name=effective_name, airflow_bundle=airflow_bundle), encoding="utf-8"
+    )
     created_files.append(setup_path.resolve())
 
     # 6. Write warnings file if any warnings were collected
@@ -2055,9 +2063,10 @@ def _build_databricks_yml(
     spark_version: str | None = None,
     node_type_id: str | None = None,
     include_cluster_variables: bool = True,
-    require_cluster_variables: bool = True,
+    airflow_bundle: bool,
     extra_variables: dict[str, Any] | None = None,
     pydabs_resources: list[str] | None = None,
+    include_sources: bool = True,
 ) -> dict[str, Any]:
     """Builds the root ``databricks.yml`` configuration as a dict.
 
@@ -2073,12 +2082,12 @@ def _build_databricks_yml(
             False when no task in the bundle uses classic compute (every
             generated notebook runs on serverless), so the bundle stays
             free of unused tunables.
-        require_cluster_variables: When True, the two variables are required (no default) and a
-            source value only appears in their descriptions. When False they default to the
-            source value, as ADF bundles do.
+        airflow_bundle: Airflow bundles require explicit classic compute settings and a stable
+            deployment root for staging and production. ADF uses the source cluster defaults.
         extra_variables: Additional variable declarations (name -> DAB
             declaration dict) to merge into the ``variables`` block, e.g.
             the source-side variables a Lakeflow Connect pipeline references.
+        include_sources: Whether the bundle writes files under src/.
         pydabs_resources: ``python.resources`` entries (``<module>:load_resources``)
             for dbt-factory PyDABs hooks. When present, a ``python:`` block is
             emitted so ``bundle deploy`` runs each hook to build its dbt job.
@@ -2096,7 +2105,7 @@ def _build_databricks_yml(
             "default": schema,
         },
     }
-    if include_cluster_variables and require_cluster_variables:
+    if include_cluster_variables and airflow_bundle:
         variables.update(required_cluster_variables(spark_version=spark_version, node_type_id=node_type_id))
     elif include_cluster_variables:
         variables["node_type_id"] = {
@@ -2130,18 +2139,10 @@ def _build_databricks_yml(
         "include": [
             "resources/*.yml",
         ],
-        # Force the generated notebook sources into the deploy sync set. DABs derives its
-        # sync set by honoring .gitignore, and the default output dir (./flowx_output) is
-        # commonly gitignored, which would otherwise make `bundle deploy` upload zero files
-        # and leave the job's notebooks missing. A nested .gitignore negation can't recover
-        # this (git won't re-include a path under an excluded parent), so sync.include is the
-        # only reliable override. Harmless when the dir isn't ignored.
-        "sync": {
-            "include": [
-                "src/**",
-            ],
-        },
     }
+    if include_sources:
+        # Gitignored output directories need an explicit sync glob, but strict validation rejects unmatched globs.
+        config["sync"] = {"include": ["src/**"]}
     if pydabs_resources:
         # PyDABs hooks build dbt jobs at deploy time; venv_path points at the project's own venv
         # (created by `make setup` / `uv sync`), which must have `databricks-dbt-factory` installed.
@@ -2157,6 +2158,17 @@ def _build_databricks_yml(
             "mode": "production",
         },
     }
+    if airflow_bundle:
+        variables["flowx_deployment_root"] = {
+            "description": "Stable workspace directory for staging and production, owned by the release identity."
+        }
+        config["targets"]["dev"]["variables"] = {
+            "flowx_deployment_root": "/Workspace/Users/${workspace.current_user.userName}/.bundle"
+        }
+        for target in ("staging", "prod"):
+            config["targets"][target]["workspace"] = {
+                "root_path": "${var.flowx_deployment_root}/${bundle.name}/${bundle.target}"
+            }
     return config
 
 
@@ -2990,9 +3002,8 @@ def _build_job_resource(
         job_def["timeout_seconds"] = workflow.timeout_seconds
     if workflow.max_concurrent_runs is not None:
         job_def["max_concurrent_runs"] = workflow.max_concurrent_runs
-    if workflow.source == "airflow" and workflow.schedule:
-        # Airflow holds a run that would exceed max_active_runs until a slot frees; without queueing a
-        # Databricks job skips it instead.
+    if workflow.source == "airflow":
+        # On-demand children can reach their concurrency limit when parent backfills overlap.
         job_def["queue"] = {"enabled": True}
     if workflow.email_notifications:
         job_def["email_notifications"] = {
@@ -3056,6 +3067,8 @@ def _build_job_resource(
     # C-10 (SCHED-001): render the workflow schedule / trigger spec.
     schedule_spec = getattr(workflow, "schedule", None)
     if schedule_spec:
+        if workflow.source == "airflow":
+            schedule_spec = {**schedule_spec, "pause_status": "PAUSED"}
         _apply_schedule_to_job(job_def, schedule_spec)
         # SCHED3-003: trigger-supplied parameter overrides update the matching job.parameter defaults so
         # scheduled runs get the trigger's pinned values; unknown names are ignored to keep job_def valid.
