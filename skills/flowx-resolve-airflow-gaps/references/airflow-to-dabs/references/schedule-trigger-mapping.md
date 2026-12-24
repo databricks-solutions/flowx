@@ -78,7 +78,32 @@ schedule:
   pause_status: PAUSED                     # unpause at cutover
 ```
 
-Generated jobs always start `PAUSED`. During the migration the Airflow DAG is still scheduled, so an unpaused job runs alongside it and repeats its writes. `MIGRATION_NOTES.md` carries the cutover step: pause or remove the Airflow DAG, then set `pause_status: UNPAUSED` (or unpause in the Jobs UI). The same applies to `trigger` and `continuous` blocks.
+Generated automatic triggers start `PAUSED`. Check the resolved target and the deployed job. An explicit [resource setting overrides a pause preset](https://docs.databricks.com/aws/en/dev-tools/bundles/deployment-modes#presets). Pausing automatic triggers still permits manual and API calls. Keep on-demand jobs free of automatic triggers.
+
+### Managed Airflow checklist
+
+Compare a scoped list of live DAG IDs against the actual deployed revision and the conversion inventory. Investigate missing, extra or duplicate IDs, import failures, generated DAGs and unresolved dynamic names. Keep connection IDs and backend names only. Check source identity, outbound connectivity to the workspace, target run permissions, and access to every data store under the new run identity. Map credentials individually to supported Unity Catalog connections, storage credentials, or secrets as appropriate.
+
+| Source | Collect and verify |
+| --- | --- |
+| [Amazon MWAA](https://docs.aws.amazon.com/mwaa/latest/userguide/working-dags.html) | S3 DAG prefix, requirements and plugin versions, startup script, execution role and network. [MWAA Serverless](https://docs.aws.amazon.com/mwaa/latest/mwaa-serverless-userguide/what-is-mwaa-serverless.html) workflow YAML needs a separate translation or original Python DAGs. |
+| [Cloud Composer / Managed Service for Apache Airflow](https://docs.cloud.google.com/composer/docs/composer-3/manage-dags) | Confirm bucket sync, image version, PyPI packages, service account, network and any BigQuery or Dataproc dependencies. |
+| [ADF Workflow Orchestration Manager](https://learn.microsoft.com/en-us/previous-versions/azure/data-factory/concepts-workflow-orchestration-manager) and [Fabric Apache Airflow jobs](https://learn.microsoft.com/en-us/fabric/data-factory/apache-airflow-jobs-concepts) | Identify the host, imported or Git-backed DAGs, packages, runtime, secret backend and available network path. Distinguish Airflow Python from ADF pipeline JSON. |
+| [Astronomer Astro](https://www.astronomer.io/docs/astro/deploy-project-image) | Match the running image and DAG-only deploy to their revisions. Capture Runtime, Dockerfile, OS packages, Python requirements and plugins. |
+
+### Publication checklist for retries and overlapping runs
+
+- [Queueing](https://docs.databricks.com/aws/en/jobs/configure-job#queue) lets runs wait for capacity for up to 48 hours. Verify the resolved and deployed settings. It cannot detect duplicate business batches. A Jobs idempotency token identifies one submission. Two distinct tokens can still request the same date.
+- Scope scratch output to the job run ID. Publish against a stable key such as the business date and source revision. Check all normalized business fields before collapsing duplicates. Reject conflicting rows or apply a documented source ordering rule. Compare order keys and amounts even when totals agree.
+- For a closed, known set of batches, one option is to seed one pending Delta row per key before writers start. Use a [conditional UPDATE](https://docs.databricks.com/aws/en/sql/language-manual/delta-update) to publish the payload and owner together only while the row is pending. Read back after conflicts or lost acknowledgements. Accept an exact replay and block a conflicting one. Avoid assuming a primary key constraint enforces uniqueness. Treat corrections as a separate reviewed operation.
+- Test two writers on the same batch and a simultaneous backfill of a different batch. Inject a failure immediately after commit. Verify the winner stays unchanged on replay and inspect affected rows in table history. Separate Delta writes and external notifications require their own reconciliation and deduplication.
+
+### Transfer and roll back scheduling
+
+1. Record the current owner, external callers, interval semantics, timezone, catchup, retries, notification routes and publication boundary. Test the installed provider against an isolated job with an explicit batch ID and a deliberate failure.
+2. Keep the target paused. Freeze source submissions, including API clients, and drain active, queued, deferred and retrying tasks plus downstream jobs. Reconcile expected batches against durable publication records. A later success can hide an earlier missing batch.
+3. Enable only the chosen parent trigger through its deployment configuration. Read back all schedules and verify the first committed result. Check missed events, overlaps and side effects explicitly.
+4. For rollback, pause the new trigger first. Drain again and check the publication records. Resolve partial writes before retrying. Restore the previous owner from the first unpublished batch, skipping later committed dates. Check catchup before resuming the source. Retire a shared environment only after every remaining workflow has an owner and the rollback window closes.
 
 ### Timezone Mapping
 
@@ -103,7 +128,7 @@ The schedule's timezone is the timezone of the DAG's `start_date`, read from the
 
 ## Sensor to Trigger Mapping
 
-Airflow sensors that block execution until a condition is met map to DABs job-level triggers or are absorbed into task dependencies.
+Preserve the run boundary first. A scheduled DAG polls after it starts. Retain the wait and the deadline even if a file arrives late. Multiple independent triggers cannot express that sequence. Only consider an event redesign when the sensor gates all work, its output is unused and the owner accepts the different handling of existing data, timeouts and retries.
 
 ### File-Based Sensors -> `trigger.file_arrival`
 
@@ -120,6 +145,7 @@ wait_for_data = S3KeySensor(
     task_id="wait_for_data",
     bucket_name="landing-zone",
     bucket_key="data/{{ ds }}/*.parquet",
+    wildcard_match=True,
     poke_interval=60,
     timeout=3600,
 )
@@ -141,7 +167,7 @@ process_landing_job:
 **Key differences:**
 
 - Airflow sensors are task-level (block one task). DABs triggers are job-level (start the whole job).
-- Move the sensor to the job trigger. Downstream tasks that depended on the sensor now just run as the first task(s) in the job.
+- This example changes behavior. A [file arrival](https://docs.databricks.com/aws/en/jobs/file-arrival-triggers) watches a directory recursively. It cannot match a wildcard, an exact key or a logical date. Select dates from a closed-batch manifest and recheck the partition predicate before writing.
 - Always set `queue.enabled: true` on a file-arrival job so an arrival detected while the job is at its concurrency limit waits instead of producing a skipped run.
 - A file-arrival trigger is recursive: it watches new files in every subdirectory below `url`. Configure Auto Loader or any custom discovery code to scan the same root recursively, and preserve the original sensor's filename/glob filtering in the ingestion task. If the ingestion code lists only the top-level directory while the trigger watches descendants, nested arrivals can start runs that never process those files.
 - Only new arrivals trigger a run. Files already present when the trigger is created do not bootstrap the job. Add a deployment action to `MIGRATION_NOTES.md`: run the job once manually to process existing files, normally with Auto Loader `cloudFiles.includeExistingFiles=true` and a durable checkpoint, then let the trigger handle later arrivals.
@@ -150,6 +176,10 @@ process_landing_job:
 ---
 
 ### Table-Based Sensors -> `trigger.table_update`
+
+The table below describes event redesigns. A [job completion](https://docs.databricks.com/aws/en/jobs/job-completion-triggers) or a table update does not identify the expected logical run. Check the upstream task state and date offset when those matter. For a data contract, verify the close record for the requested date, including during repairs.
+
+A [SQL condition](https://docs.databricks.com/aws/en/jobs/trigger-sql-conditions) in `QUERY_RETURNS_ROWS` mode passes on any row. Use `SELECT 1 FROM orders HAVING COUNT(*) > 0` for a nonempty check. A bare `SELECT COUNT(*)` returns a row even at zero. A failed condition suppresses that event. Retain an in-run sensor for repeated attempts, custom predicates and deadlines.
 
 | Airflow Sensor | Trigger Config |
 |---|---|
@@ -304,8 +334,8 @@ faithful mapping and must be flagged.
 | Airflow `trigger_rule` | `run_if` | Delta to record |
 |---|---|---|
 | `none_failed` | `NONE_FAILED` | Confirm skip semantics for the specific fan-in. |
-| `none_failed_min_one_success` | `NONE_FAILED` | Drops the "at least one succeeded" clause: the task **also runs when every upstream skipped**. `AT_LEAST_ONE_SUCCESS` is the wrong substitute — it allows the task to run while another upstream has failed. |
-| `none_failed_or_skipped` (deprecated alias) | `NONE_FAILED` | Same as `none_failed`. |
+| `none_failed_min_one_success` | `NONE_FAILED` | With [all inputs excluded](https://docs.databricks.com/aws/en/jobs/run-if), the join is excluded. Check that skips translate to exclusions. Upstream failures and successful no-ops behave differently. `AT_LEAST_ONE_SUCCESS` is the wrong substitute — it allows the task to run while another upstream has failed. |
+| `none_failed_or_skipped` (deprecated alias) | `NONE_FAILED` | Same as `none_failed_min_one_success`. |
 
 **Flag — no faithful mapping; use a `condition_task` or surface for manual review:**
 

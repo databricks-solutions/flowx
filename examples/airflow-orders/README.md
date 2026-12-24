@@ -6,9 +6,11 @@ Pass the business date to every task and verify a close record for that same dat
 
 **For scheduler cutover**, follow the [managed Airflow checklist and rollback drill](cutover/README.md). Compare deployed DAG IDs with the discovery inventory, stop external submissions, stage a single UTC schedule and recover the missing December 1 batch without rewriting December 2.
 
+**For duplicate delivery**, use the [concurrent publication drill](atomic/README.md). Two runs for December 1 compete while December 2 runs alongside them. The winning task fails after committing. The test checks the retry, a separate replay and an equal-total conflict against Delta history.
+
 ## Run the comparison locally
 
-From the Flowx checkout, run the following command with Bash, uv and the Databricks CLI on your path. The script uses Python 3.12 and installs isolated dependencies using uv. It creates a temporary Airflow metadata database and requests the CLI's local bundle schema. It makes no deployment and needs no cloud credentials.
+From the flowx checkout, run the following command with Bash, uv and the Databricks CLI on your path. The script uses Python 3.12 and installs isolated dependencies using uv. It creates a temporary Airflow metadata database and requests the CLI's local bundle schema. It makes no deployment and needs no cloud credentials.
 
 ```bash
 bash examples/airflow-orders/run.sh
@@ -20,7 +22,7 @@ The first line names a fresh working directory. Retain it for review. The run le
 | --- | --- |
 | `orders/metadata/inventory.json` | Three verified DAGs. Failures or gaps invalidate the automatic route for this example. |
 | `evidence/translation_report.json` | Translation report captured before packaging prunes intermediate files. |
-| `orders/resources/` and `orders/src/` | Original Flowx-generated jobs and notebooks. |
+| `orders/resources/` and `orders/src/` | Original flowx-generated jobs and notebooks. |
 | `reviewed/resources/daily_orders.yml` and `reviewed/src/wait_for_batch.py` | The additional parent job and its [readiness check](reviewed/src/wait_for_batch.py). Compare it with [the reviewed source](reviewed/resources/daily_orders.yml). |
 | `airflow.log`, `baseline/`, `shadow/` | Local Airflow task runs and separate file trees for the source and candidate. Inspect these after a failed comparison. |
 
@@ -47,7 +49,7 @@ flowchart TD
     C -->|Yes| R["Proceed to workspace validation"]
 ```
 
-The [source](dags/orders.py) uses an external caller to run the DAGs in order. [baseline.py](baseline.py) performs that role locally. Flowx preserves each DAG boundary. The reviewed parent owns the cross-job order that the external caller previously supplied. Keep the children unscheduled and run only the parent during a replay.
+The [source](dags/orders.py) uses an external caller to run the DAGs in order. [baseline.py](baseline.py) performs that role locally. flowx preserves each DAG boundary. The reviewed parent owns the cross-job order that the external caller previously supplied. Keep the children unscheduled and run only the parent during a replay.
 
 The added wait makes a caller assumption explicit. Publish the order file first and the immutable close record last. The parent looks only in the requested date directory. A missing file causes a retry within the current attempt. Malformed JSON, a wrong close date or a permissions error fails the check. The publish step checks the date, count and cents again. Polling occupies compute, and a Jobs retry can restart the one-hour clock. Use an external readiness signal or a short fail-and-repair policy for long waits.
 
@@ -88,7 +90,7 @@ Use a clean directory containing only `databricks.yml`, `resources/` and `src/` 
 
 ## What must happen before cutover?
 
-1. **Workspace validation.** Review the generated files, isolate a development target and validate the reviewed bundle against it. Copy synthetic inputs to a dedicated writable Unity Catalog volume. Supply its absolute path as `root` and pass `business_date` explicitly. Keep paths free of quotes and backslashes because Flowx passes keyword arguments via JSON widgets. Never point the example at a production folder.
+1. **Workspace validation.** Review the generated files, isolate a development target and validate the reviewed bundle against it. Copy synthetic inputs to a dedicated writable Unity Catalog volume. Supply its absolute path as `root` and pass `business_date` explicitly. Keep paths free of quotes and backslashes because flowx passes keyword arguments via JSON widgets. Never point the example at a production folder.
 2. **Shadow runs.** Run the parent on the same two dates and replay the failures. Check the run identity, volume grants, child parameters, failed-task repair, retry budget and the absence of external side effects. Capture run IDs and output diffs. Validate the SQL in the target warehouse. Local schema checks cannot establish any of these.
 3. **Hybrid phase.** Leave the old schedule in charge. After parity, let [DatabricksRunNowOperator](https://docs.databricks.com/aws/en/jobs/how-to/use-airflow-with-jobs) call the deployed parent, passing the business date and a dedicated root. Do not enable a second scheduler. Confirm provider compatibility and failure propagation in the actual Airflow environment.
 4. **Handoff.** Stop the original trigger and external submissions, drain queued and active runs, then reconcile every expected date against committed output. Enable the selected Jobs trigger only after verifying how it obtains a closed date. A [job completion](https://docs.databricks.com/aws/en/jobs/job-completion-triggers) event cannot correlate business dates. A [file arrival](https://docs.databricks.com/aws/en/jobs/file-arrival-triggers) can arrive before a batch is closed. For a multi-date landing area, select pending dates from the manifest and reconcile missed arrivals.
@@ -96,4 +98,4 @@ Use a clean directory containing only `databricks.yml`, `resources/` and `src/` 
 
 ## What belongs in the next test?
 
-Keep the minimal path reproducible. Test [Airflow 3 assets and mapped task groups](https://github.com/park-peter/airflow-to-dabs/tree/v0.2.9/examples/dynamic-mapping), [Cosmos and dbt](https://github.com/park-peter/airflow-to-dabs/tree/v0.2.9/examples/dbt-cosmos) and [the S3 and branching example](https://github.com/park-peter/airflow-to-dabs/tree/v0.2.9/examples/customer-orders) as separate variants. For an unresolved leaf task, review the [Flowx gap workflow](../../skills/flowx-resolve-airflow-gaps/SKILL.md). A branch, trigger or dependency change needs explicit workflow design. Keep standalone skill output separate from the Flowx bundle and validate any changed behavior.
+Keep the minimal path reproducible. Test [Airflow 3 assets and mapped task groups](https://github.com/park-peter/airflow-to-dabs/tree/v0.2.9/examples/dynamic-mapping), [Cosmos and dbt](https://github.com/park-peter/airflow-to-dabs/tree/v0.2.9/examples/dbt-cosmos) and [the S3 and branching example](https://github.com/park-peter/airflow-to-dabs/tree/v0.2.9/examples/customer-orders) as separate variants. For an unresolved leaf task, review the [flowx gap workflow](../../skills/flowx-resolve-airflow-gaps/SKILL.md). A branch, trigger or dependency change needs explicit workflow design. Keep standalone skill output separate from the flowx bundle and validate any changed behavior.

@@ -1,4 +1,4 @@
-"""Compare in-scope DAG IDs from a running Airflow service with a Flowx discovery inventory."""
+"""Compare in-scope DAG IDs from a running Airflow service with a flowx discovery inventory."""
 
 import argparse
 import json

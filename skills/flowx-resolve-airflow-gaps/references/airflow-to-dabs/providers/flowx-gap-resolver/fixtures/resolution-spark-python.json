@@ -3,7 +3,7 @@
     {
       "disposition": "preserved_by_flowx",
       "name": "task_id",
-      "rationale": "Flowx preserves task identity."
+      "rationale": "flowx preserves task identity."
     },
     {
       "disposition": "consumed",

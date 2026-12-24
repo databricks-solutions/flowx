@@ -23,7 +23,7 @@ To practice transferring ownership, use the [schedule and rollback drill](../cut
 
 ## Reproduce the development test
 
-These commands use real serverless compute and a new managed volume. Use a personal development profile with permission to create a schema, volume, tables and jobs. Use a fresh, simple lowercase schema name and never reuse a production path. Start in the Flowx checkout after completing [the local comparison](../run.sh). Set `LOCAL_RUN` to the temporary directory printed by that run, `CATALOG` to a simple lowercase development catalog name, and `DATABRICKS_CONFIG_PROFILE` to the intended CLI profile.
+These commands use real serverless compute and a new managed volume. Use a personal development profile with permission to create a schema, volume, tables and jobs. Use a fresh, simple lowercase schema name and never reuse a production path. Start in the flowx checkout after completing [the local comparison](../run.sh). Set `LOCAL_RUN` to the temporary directory printed by that run, `CATALOG` to a simple lowercase development catalog name, and `DATABRICKS_CONFIG_PROFILE` to the intended CLI profile.
 
 ```bash
 set -euo pipefail
@@ -71,7 +71,7 @@ done
 diff -r "$WORK/before" "$WORK/2026-12-02"
 ```
 
-Check the reconciliation notebook output for matching Delta snapshots of both dates. This test uses exactly two dates and one writer. The two audit table writes are separate transactions. The example uses small synthetic JSON and driver-side comparisons. For production, compare keys in distributed SQL, isolate concurrent runs by batch ID, and protect the final publication with an atomic write.
+Check the reconciliation notebook output for matching Delta snapshots of both dates. This test uses exactly two dates and one writer. The two audit table writes are separate transactions. The example uses small synthetic JSON and driver-side comparisons. For production, compare keys in distributed SQL, isolate concurrent runs by batch ID, and protect the final publication with an [atomic write](../atomic/README.md).
 
 ## Cleanup and cutover
 

@@ -488,7 +488,9 @@ submit_run = DatabricksSubmitRunOperator(
 
 **DABs task type:** `run_job_task`
 
-Map `job_id` directly. Map `notebook_params`, `python_params`, or `jar_params` to `job_parameters`. The deferrable variant maps identically.
+**During a hybrid cutover**, let Airflow own the schedule. Deploy the parent job on demand and use the [Databricks provider](https://docs.databricks.com/aws/en/jobs/how-to/use-airflow-with-jobs) to call it with a business date resolved once by the caller. Keep credentials in an Airflow connection. Wait for completion and verify that a failed Jobs task fails the Airflow task before retiring the original DAG. When using an idempotency token, keep it stable across retries of the same submission and unique across intentional replays. The Jobs limit is 64 characters. Reusing a token can return the earlier failed run. Decide explicitly between repairing it and starting a new run.
+
+**When retiring the caller**, map the deployed job ID in the target workspace and explicitly pass the target's named string parameters. Use the bundle resource ID reference when both jobs are in the same bundle. Verify the connection and run identity before reusing an existing numeric ID. The native Run Job task waits for completion. Review `wait_for_termination=False`, `repair_run`, cancellation, XCom consumers and idempotency settings separately. A deferrable operator can still wait for completion.
 
 **Airflow:**
 
@@ -496,7 +498,8 @@ Map `job_id` directly. Map `notebook_params`, `python_params`, or `jar_params` t
 trigger_job = DatabricksRunNowOperator(
     task_id="trigger_downstream",
     job_id=12345,
-    notebook_params={"env": "prod", "date": "{{ ds }}"},
+    job_parameters={"business_date": "{{ params.business_date }}", "run_full_validation": "true"},
+    wait_for_termination=True,
 )
 ```
 
@@ -507,9 +510,11 @@ trigger_job = DatabricksRunNowOperator(
   run_job_task:
     job_id: 12345
     job_parameters:
-      env: "prod"
-      date: "{{job.parameters.run_date}}"
+      business_date: "{{job.parameters.business_date}}"
+      run_full_validation: "true"
 ```
+
+Declare `business_date` on the caller. Inspect the [installed provider](https://airflow.apache.org/docs/apache-airflow-providers-databricks/stable/_api/airflow/providers/databricks/operators/databricks/index.html) before inferring defaults. Version 7.26.0 can forward DAG parameters when `job_parameters` is missing or empty. Avoid mixing job-level parameters with legacy fields. Map legacy `notebook_params` only after checking the child accepts those names. Positional `python_params` and `jar_params` require an explicit mapping to the child's ordered arguments. Preserve the invocation for review until that contract is known.
 
 ---
 
@@ -1403,8 +1408,8 @@ tasks:
 
 - **Concurrency + queueing.** Set the parent `for_each_task.concurrency`, raise the child job's
   `max_concurrent_runs` to at least that value, and set `queue: { enabled: true }` on the child
-  job — bundle/API jobs do **not** inherit the UI's default-on queueing, so without it excess
-  iterations are skipped rather than queued. Size `max_concurrent_runs` for overlapping parent
+  job. Check the deployed queue setting to avoid skipped iterations at capacity.
+  Size `max_concurrent_runs` for overlapping parent
   runs too (K parent runs × N iterations).
 - **Run Job nesting ≤ 3 levels.** `for_each → run_job → child` uses one level; if the child itself
   calls Run Job, verify total depth stays within 3.
@@ -1856,7 +1861,7 @@ with a note is the faithful mapping.
 
 ## Tier 3: Sensor to Trigger Mappings
 
-Airflow sensors that wait for external conditions map to DABs job-level triggers.
+Preserve scheduled and mid-run waits. The trigger examples below are event-driven alternatives subject to the checks in `references/schedule-trigger-mapping.md`.
 
 ---
 
@@ -2027,7 +2032,7 @@ trigger:
 
 **DABs equivalent:** job-level `trigger.file_arrival`
 
-The sensor's bucket/key path maps to a Unity Catalog external location or volume URL.
+For an approved redesign, monitor the parent directory of a Unity Catalog external location or volume and enforce the business date and filename predicate during ingestion. Keep the task for cron-then-wait or exact-key checks.
 
 **Airflow:**
 
@@ -2036,6 +2041,7 @@ wait_for_file = S3KeySensor(
     task_id="wait_for_upload",
     bucket_name="data-landing",
     bucket_key="incoming/{{ ds }}/*.csv",
+    wildcard_match=True,
     poke_interval=60,
     timeout=3600,
 )
@@ -2068,7 +2074,9 @@ Apply the complete file-arrival contract from `references/schedule-trigger-mappi
 
 **DABs equivalent:** `depends_on` (same job), `run_job_task` (cross-job), or `trigger.table_update`
 
-**Same job:** use `depends_on` on the task key.
+Check the logical run, offset, task state and failure policy. A job completion or table update alone cannot correlate business dates.
+
+**Same job:** use `depends_on` on the task key when both tasks belong to the same logical run.
 **Cross-job, table-driven:** use `trigger.table_update` to fire when a table is updated by the upstream job.
 **Cross-job, explicit:** use `run_job_task` in the upstream job to chain them.
 
@@ -2097,7 +2105,7 @@ resources:
 
 **DABs equivalent:** `trigger.table_update` or `notebook_task` with polling logic.
 
-If the SQL checks for table row existence or freshness, convert to a `trigger.table_update`. If the SQL checks an arbitrary condition, wrap it in a `notebook_task`.
+A table update does not prove row existence or freshness. Preserve the first-cell predicate, empty-result behavior and failure checks in a polling task. Use a trigger only when its event alone is sufficient.
 
 ---
 

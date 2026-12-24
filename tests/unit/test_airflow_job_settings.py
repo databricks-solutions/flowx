@@ -283,7 +283,7 @@ def _job(tmp_path: Path, pipeline: Pipeline) -> dict:
         "None",
     ],
 )
-def test_queueing_follows_whether_the_job_is_scheduled(tmp_path: Path, schedule: str) -> None:
+def test_queueing_covers_scheduled_and_on_demand_jobs(tmp_path: Path, schedule: str) -> None:
     dag_path = tmp_path / "dag.py"
     dag_path.write_text(
         "from datetime import timedelta\n"
@@ -296,7 +296,9 @@ def test_queueing_follows_whether_the_job_is_scheduled(tmp_path: Path, schedule:
 
     job = _job(tmp_path, load_airflow_dag(dag_path))
 
-    assert job.get("queue") == ({"enabled": True} if schedule != "None" else None)
+    assert job["queue"] == {"enabled": True}
+    if schedule == "None":
+        assert not {"trigger", "schedule", "continuous"}.intersection(job)
 
 
 def test_file_arrival_trigger_queues_runs(tmp_path: Path) -> None:

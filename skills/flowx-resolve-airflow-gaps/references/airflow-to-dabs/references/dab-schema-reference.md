@@ -14,6 +14,8 @@ include:
   - resources/*.yml
 
 variables:
+  deployment_root:
+    description: Stable workspace directory owned by the release identity
   # Declare each only when a generated task uses it, with no default. `bundle validate`
   # then reports the value the user must supply.
   spark_version:                           # only with classic job compute
@@ -26,14 +28,17 @@ variables:
 targets:
   dev:
     mode: development
+    variables:
+      deployment_root: /Workspace/Users/${workspace.current_user.userName}/.bundle
     workspace:
       host: <DEV_WORKSPACE_URL>              # literal; auth fields do not interpolate variables
   prod:
     mode: production
     workspace:
+      root_path: ${var.deployment_root}/${bundle.name}/${bundle.target}
       host: <PROD_WORKSPACE_URL>
     run_as:
-      service_principal_name: ${var.service_principal}
+      service_principal_name: <SERVICE_PRINCIPAL>
 ```
 
 ---
@@ -85,7 +90,7 @@ resources:
         source: airflow-migration
       max_concurrent_runs: 1
       queue:
-        enabled: true        # Required by this skill for file-arrival jobs.
+        enabled: true        # Queue overlapping batch submissions, including on-demand runs.
       timeout_seconds: 3600
 
       # Schedule (see Schedule section below)
@@ -441,8 +446,8 @@ gates how many of its runs proceed at once. When a job is triggered repeatedly �
 `for_each_task` with `concurrency > 1` whose body is a `run_job_task` — raise the target job's
 `max_concurrent_runs` to at least that concurrency (and account for **overlapping parent runs**),
 otherwise excess triggers serialize. Also set `queue: { enabled: true }` explicitly on the target
-job: a bundle/API-defined job does **not** inherit the UI's default-on queueing, so without it
-excess concurrent triggers are **skipped** rather than queued (queued runs wait up to 48 h).
+job and check the resolved target. When queueing is disabled, excess triggers can be skipped.
+Queued runs wait up to 48 hours.
 
 ```yaml
 resources:
@@ -451,7 +456,7 @@ resources:
       name: region_pipeline
       max_concurrent_runs: 8          # ≥ the driving for_each concurrency (+ overlapping parents)
       queue:
-        enabled: true                 # bundle jobs don't inherit UI default-on queueing
+        enabled: true                 # wait when the child reaches its concurrency limit
       # ... tasks ...
 ```
 

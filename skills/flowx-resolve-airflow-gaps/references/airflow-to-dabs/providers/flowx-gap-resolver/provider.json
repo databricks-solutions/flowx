@@ -12,8 +12,8 @@
     "fixtures/resolution-deferred.json"
   ],
   "flowx_pin": {
-    "commit": "1d087309a5256787261695e0bef68c90c5b62fc4",
-    "content_sha256": "74aa597c076d48c569d6c6746be570d909a12cde5063431b13737e20fb88e382",
+    "commit": "ad5890e0300da4f039350c9c33ec059a0b598f27",
+    "content_sha256": "ffe83b6d80c6d113871e9163e3ecaf12a330fa108bee6f796c5c9e6a2a0f8fad",
     "contract_version": "1",
     "repository": "https://github.com/park-peter/airflow-to-dabs",
     "tag": "v0.2.9"

@@ -483,6 +483,9 @@ def render_setup_md(prereqs: Prereqs, *, bundle_name: str, airflow_bundle: bool 
                 '--var "flowx_deployment_root=$RELEASE_ROOT"` and supply the same value at deployment. '
                 "Preserve the existing state path when updating a deployment to avoid creating duplicate jobs.",
                 "",
+                "Scheduled and on-demand jobs use queueing. A queued run can still repeat a write. "
+                "Isolate staging by run ID and test replay after a committed write using a stable business key.",
+                "",
             ]
         )
 
