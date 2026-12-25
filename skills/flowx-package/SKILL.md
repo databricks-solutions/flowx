@@ -205,8 +205,9 @@ Where:
   Pass `--report <path>` only to override.
 - Other parameters are from step 2
 - After a successful build, `package` **prunes the transient `<output_dir>/.work/`** so the
-  final tree contains only the bundle and the kept `metadata/` files. Pass `--keep-intermediates`
-  to retain `.work/` for debugging.
+  final tree contains only the bundle and the kept `metadata/` files. Before pruning it copies the
+  report it built from to `metadata/translation_report.json`, which `flowx-validate` reads. Pass
+  `--keep-intermediates` to retain `.work/` for debugging.
 
 Airflow package preflight fails when an unreviewed deterministic report still contains gap findings. Prefer the fingerprint-bound `resolve-agentic` workflow. If the user deliberately wants a bundle that retains linked `NotImplementedError` placeholders, require explicit acknowledgment through MCP `allow_unresolved_gaps=true` or CLI `--allow-unresolved-gaps`; a successful MCP package then returns `status="packaged_with_unresolved_gaps"`. A reviewed agentic report is validated against persisted evidence and returns `completed_with_reviewed_gaps` when reviewed placeholders remain.
 
