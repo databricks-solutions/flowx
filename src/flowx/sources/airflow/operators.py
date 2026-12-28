@@ -221,16 +221,22 @@ _DEFAULT_POKE_INTERVAL = 60
 _DEFAULT_SENSOR_TIMEOUT = 604800
 
 
+def _positive_integer_product(node: ast.expr) -> int | None:
+    """Accepts only multiplication trees whose factors are positive integer literals."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        left = _positive_integer_product(node.left)
+        right = _positive_integer_product(node.right)
+        return left * right if left is not None and right is not None else None
+    value = literal_value(node)
+    return value if type(value) is int and value > 0 else None
+
+
 def _sensor_seconds(node: ast.expr | None, default: int) -> int | float | None:
     """Resolves positive sensor durations without executing DAG code."""
     if node is None:
         return default
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-        left = literal_value(node.left)
-        right = literal_value(node.right)
-        if type(left) is int and type(right) is int and left > 0 and right > 0:
-            return left * right
-        return None
+        return _positive_integer_product(node)
     value = literal_value(node)
     if type(value) is int and value > 0:
         return value

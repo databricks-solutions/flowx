@@ -220,7 +220,7 @@ def _load_airflow_module(
         if trigger_candidate is not None:
             trigger_var, covered_tasks = trigger_candidate
             _, sensor_operator, sensor_arguments = visitor.operators[trigger_var]
-            trigger = _trigger_from_sensor(sensor_operator, visitor.default_args_for(trigger_var) | sensor_arguments)
+            trigger = _trigger_from_sensor(sensor_operator, sensor_arguments, visitor.default_args_for(trigger_var))
             if trigger is not None:
                 schedule = trigger
                 dropped.add(trigger_var)

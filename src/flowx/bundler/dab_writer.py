@@ -852,7 +852,9 @@ def write_bundle_group(
         pydabs_dbt_factories=pydabs_dbt_factory_configs,
         airflow_backfills=airflow_backfill_configs,
         airflow_schedules=[
-            workflow.name for workflow in workflows if workflow.source == "airflow" and workflow.schedule
+            workflow.name
+            for workflow in _iter_prepared_workflows(workflows)
+            if workflow.source == "airflow" and workflow.schedule
         ],
         skipped_pipelines=list(skipped_pipelines or []),
         left_out_dags=list(left_out_dags or []),
@@ -887,7 +889,7 @@ def write_bundle_group(
 
 
 def _iter_prepared_workflows(workflows: list[PreparedWorkflow]) -> Iterator[PreparedWorkflow]:
-    """Yields each workflow of the group followed by its inner ForEach jobs."""
+    """Yields every job in the bundle, including combined Airflow DAGs and inner ForEach jobs."""
     for workflow in workflows:
         yield workflow
         yield from workflow.inner_workflows

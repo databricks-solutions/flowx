@@ -2380,6 +2380,31 @@ def test_sensor_cannot_drop_a_predicate_or_invent_a_deadline(arguments, schedule
     assert [item.task_key for item in _by_key(pipeline)["publish"].depends_on] == ["wait"]
 
 
+@pytest.mark.parametrize("timeout", ["60 * 60 * 24", "24 * (60 * 60)"])
+def test_sensor_duration_accepts_nested_integer_products(timeout):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "with DAG(dag_id='orders', schedule='@daily'):\n"
+        f"    wait = S3KeySensor(task_id='wait', bucket_key='s3://landing/orders/', timeout={timeout})\n"
+    )
+    wait = _by_key(pipeline)["wait"]
+    assert isinstance(wait, NotebookActivity)
+    assert "TIMEOUT = 86400" in wait.generated_source
+
+
+@pytest.mark.parametrize("factor", ["0", "-1", "True", "0.5", "hours()"])
+def test_sensor_duration_rejects_invalid_nested_factors(factor):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        "with DAG(dag_id='orders'):\n"
+        f"    wait = FileSensor(task_id='wait', filepath='/data/orders/', timeout=60 * ({factor} * 24))\n"
+    )
+    assert pipeline.schedule is None
+    assert isinstance(_by_key(pipeline)["wait"], PlaceholderActivity)
+
+
 def test_specific_close_key_retains_poll_interval_and_deadline(monkeypatch):
     pipeline = _load(
         "from airflow import DAG\n"
@@ -2402,11 +2427,51 @@ def test_specific_close_key_retains_poll_interval_and_deadline(monkeypatch):
     assert pauses == [0.5, 0.5]
 
 
-def test_inherited_soft_fail_blocks_sensor_lifting():
+@pytest.mark.parametrize("extra_defaults", ["", "'start_date': datetime(2024, 1, 1),"])
+def test_common_dag_defaults_allow_a_root_sensor_trigger_and_apply_to_downstream_tasks(extra_defaults):
+    pipeline = _load(
+        "from datetime import datetime, timedelta\n"
+        "from airflow import DAG\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "with DAG(dag_id='orders', schedule=None, default_args={\n"
+        f"    {extra_defaults} 'owner': 'data', 'email': ['data@example.com'], 'email_on_retry': False,\n"
+        "    'retries': 2, 'retry_delay': timedelta(minutes=5), 'email_on_failure': True}):\n"
+        "    wait = S3KeySensor(task_id='wait', bucket_key='s3://landing/orders/')\n"
+        "    publish = BashOperator(task_id='publish', bash_command='echo publish')\n"
+        "    wait >> publish\n"
+    )
+    assert pipeline.schedule == {"kind": "file_arrival", "url": "s3://landing/orders/", "pause_status": "PAUSED"}
+    assert pipeline.email_notifications == {"on_failure": ["data@example.com"]}
+    assert pipeline.tags["airflow_owner"] == "data"
+    assert "wait" not in _by_key(pipeline)
+    publish = _by_key(pipeline)["publish"]
+    assert publish.max_retries == 2
+    assert publish.min_retry_interval_millis == 300000
+    if not extra_defaults:
+        assert pipeline.reconciliation_status == "verified"
+
+
+@pytest.mark.parametrize("inherited", [True, False])
+def test_explicit_poke_interval_prevents_lifting_even_at_the_default_value(inherited):
+    defaults = "{'owner': 'data', 'poke_interval': 60}" if inherited else "{'owner': 'data'}"
+    arguments = "" if inherited else ", poke_interval=60"
     pipeline = _load(
         "from airflow import DAG\n"
         "from airflow.sensors.filesystem import FileSensor\n"
-        "with DAG(dag_id='orders', default_args={'soft_fail': True}):\n"
+        f"with DAG(dag_id='orders', default_args={defaults}):\n"
+        f"    wait = FileSensor(task_id='wait', filepath='/Volumes/main/raw/orders/'{arguments})\n"
+    )
+    assert pipeline.schedule is None
+    assert "POKE_INTERVAL = 60" in _by_key(pipeline)["wait"].generated_source
+
+
+@pytest.mark.parametrize("defaults", ["{'soft_fail': True}", "{'retries': get_retries()}"])
+def test_inherited_sensor_policy_requiring_review_blocks_lifting(defaults):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        f"with DAG(dag_id='orders', default_args={defaults}):\n"
         "    gate = FileSensor(task_id='gate', filepath='/Volumes/main/landing/orders/')\n"
     )
     assert pipeline.schedule is None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 
 from flowx.sources.airflow import operators as ops
+from flowx.sources.airflow import templating
 
 
 def _expand_group_edges(
@@ -129,13 +130,24 @@ def _root_trigger_sensor(
     return None
 
 
-def _trigger_from_sensor(operator: str, kwargs: dict[str, ast.expr]) -> dict[str, object] | None:
+_COMMON_DAG_DEFAULTS = frozenset(
+    {"owner", "start_date", "email", "email_on_failure", "email_on_retry", "retries", "retry_delay"}
+)
+
+
+def _trigger_from_sensor(
+    operator: str, sensor_arguments: dict[str, ast.expr], default_args: dict[str, ast.expr]
+) -> dict[str, object] | None:
     """Builds a job-level trigger dict from a single sensor's operator + kwargs.
 
     File sensors (S3/GCS/File/HDFS) -> ``trigger.file_arrival``; table sensors with a literal
     ``table_name`` -> ``trigger.table_update``. Returns None when the sensor can't lift.
     """
-    # A new event cannot guarantee the same batch or replay behavior as an existence check.
+    if templating.unrepresented_retry_policy_arguments(default_args, sensor_arguments):
+        return None
+    # Job metadata and downstream retry policies still apply when the entry sensor becomes a trigger.
+    kwargs = {key: value for key, value in default_args.items() if key not in _COMMON_DAG_DEFAULTS}
+    kwargs.update(sensor_arguments)
     identity = {"task_id", "dag"}
     if operator in ops.FILE_SENSORS:
         if kwargs.keys() - identity - {"bucket_key", "bucket_name", "bucket", "object", "filepath", "filepath_"}:
