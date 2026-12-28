@@ -217,6 +217,7 @@ def _sanitize_sh_line(line: str) -> str:
 
 
 # Airflow sensor defaults (seconds): poke every 60s, give up after 7 days.
+DATETIME_SENSORS = frozenset({"DateTimeSensor", "DateTimeSensorAsync"})
 _DEFAULT_POKE_INTERVAL = 60
 _DEFAULT_SENSOR_TIMEOUT = 604800
 
@@ -246,16 +247,19 @@ def _sensor_seconds(node: ast.expr | None, default: int) -> int | float | None:
 
 
 def _poke_settings(ctx: OperatorContext) -> tuple[int | float, int | float] | PlaceholderActivity:
-    """Uses defaults only for omitted durations and flags unresolved waits for review."""
+    """Validates the deadline and polling interval. Datetime waits check the clock once a minute."""
     arguments = ctx.default_args | ctx.kwargs
     inherited = {"soft_fail", "silent_fail", "never_fail", "exponential_backoff", "mode", "deferrable"}
     unsupported = sorted(inherited.intersection(ctx.default_args).difference(ctx.kwargs))
     if unsupported:
         return _placeholder(ctx, f"Preserve inherited sensor settings explicitly: {', '.join(unsupported)}.")
-    interval = _sensor_seconds(arguments.get("poke_interval"), _DEFAULT_POKE_INTERVAL)
+    interval_node = None if ctx.operator in DATETIME_SENSORS else arguments.get("poke_interval")
+    interval = _sensor_seconds(interval_node, _DEFAULT_POKE_INTERVAL)
+    if interval is None:
+        return _placeholder(ctx, "Resolve the sensor poke_interval to a positive duration before migration.")
     timeout = _sensor_seconds(arguments.get("timeout"), _DEFAULT_SENSOR_TIMEOUT)
-    if interval is None or timeout is None:
-        return _placeholder(ctx, "Resolve the sensor poke_interval and timeout to positive durations before migration.")
+    if timeout is None:
+        return _placeholder(ctx, "Resolve the sensor timeout to a positive duration before migration.")
     return interval, timeout
 
 
@@ -325,20 +329,35 @@ def _build_file_sensor(ctx: OperatorContext) -> Activity:
     poke, timeout = settings
     header = _notebook_header(ctx.task_id, ctx.operator) + (
         "import time\n\n"
-        "def _path_exists(path):\n"
+        "def _list_path(path):\n"
         "    try:\n"
-        "        entries = dbutils.fs.ls(path)\n"
+        "        return dbutils.fs.ls(path)\n"
         "    except FileNotFoundError:\n"
-        "        return False\n"
+        "        return []\n"
         "    except Exception as error:\n"
         "        if 'FileNotFoundException' in str(error) or 'PATH_NOT_FOUND' in str(error):\n"
-        "            return False\n"
-        "        raise\n"
-        "    if path.endswith('/'):\n"
-        "        return bool(entries)\n"
-        "    return any(entry.isFile() and entry.path.removeprefix('dbfs:') == path.removeprefix('dbfs:')"
-        " for entry in entries)\n\n"
+        "            return []\n"
+        "        raise\n\n"
+        "def _path_exists(path):\n"
     )
+    if ctx.operator == "FileSensor":
+        header += (
+            "    pending = [path]\n"
+            "    while pending:\n"
+            "        for entry in _list_path(pending.pop()):\n"
+            "            if entry.isFile():\n"
+            "                return True\n"
+            "            pending.append(entry.path)\n"
+            "    return False\n\n"
+        )
+    else:
+        header += (
+            "    entries = _list_path(path)\n"
+            "    if path.endswith('/'):\n"
+            "        return bool(entries)\n"
+            "    return any(entry.isFile() and entry.path.removeprefix('dbfs:') == path.removeprefix('dbfs:')"
+            " for entry in entries)\n\n"
+        )
     loop = _poll_body(ctx.operator, f"_path_exists({path!r})", f"file at {path}", poke, timeout)
     return NotebookActivity(
         name=ctx.task_id,
@@ -488,7 +507,7 @@ def _build_datetime_sensor(ctx: OperatorContext) -> Activity:
     settings = _poke_settings(ctx)
     if isinstance(settings, PlaceholderActivity):
         return settings
-    _poke, timeout = settings
+    poke, timeout = settings
     header = _notebook_header(ctx.task_id, ctx.operator) + (
         "import time\n"
         "from datetime import datetime, timezone\n\n"
@@ -498,7 +517,7 @@ def _build_datetime_sensor(ctx: OperatorContext) -> Activity:
         "    now = datetime.now(target.tzinfo or timezone.utc)\n"
         "    return now >= target\n\n"
     )
-    loop = _poll_body(ctx.operator, "_target_reached()", f"datetime {target}", 60, timeout)
+    loop = _poll_body(ctx.operator, "_target_reached()", f"datetime {target}", poke, timeout)
     return NotebookActivity(
         name=ctx.task_id,
         task_key=ctx.task_key,
@@ -1245,8 +1264,8 @@ _OPERATOR_CONSUMED_KWARGS: dict[str, frozenset[str]] = {
     "HttpSensor": frozenset({"endpoint", "poke_interval", "timeout"}),
     "HttpSensorAsync": frozenset({"endpoint", "poke_interval", "timeout"}),
     "PythonSensor": frozenset({"python_callable", "op_args", "op_kwargs", "poke_interval", "timeout"}),
-    "DateTimeSensor": frozenset({"target_time", "timeout"}),
-    "DateTimeSensorAsync": frozenset({"target_time", "timeout"}),
+    "DateTimeSensor": frozenset({"target_time", "timeout", "poke_interval"}),
+    "DateTimeSensorAsync": frozenset({"target_time", "timeout", "poke_interval"}),
 }
 # Why each consumed Dataproc argument needs no Databricks field. Google placement, identity, and API
 # call settings are superseded by Jobs compute and the job's run identity; scheduler wait settings are
@@ -1362,7 +1381,9 @@ def argument_classification(
             rationale = "placeholder_raw_definition"
         elif name in adapter_consumed:
             status = "consumed"
-            if dataproc_name in dataproc.DATAPROC_SENSORS and name == "timeout":
+            if operator in DATETIME_SENSORS and name == "poke_interval":
+                rationale = "datetime_wait_uses_fixed_clock_checks"
+            elif dataproc_name in dataproc.DATAPROC_SENSORS and name == "timeout":
                 rationale = "scheduler_wait_superseded_by_native_task"
             elif dataproc_name in _DATAPROC_CONSUMED_KWARGS:
                 rationale = _DATAPROC_ARGUMENT_RATIONALES.get(name, "operator_adapter")

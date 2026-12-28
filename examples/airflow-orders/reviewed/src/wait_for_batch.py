@@ -18,8 +18,8 @@ while True:
             raise ValueError("Wrong business date in upstream close")
         (batch / "orders.json").stat()
         break
-    except FileNotFoundError:
+    except (FileNotFoundError, json.JSONDecodeError) as error:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError(f"Missing orders or close record for {business_date}") from None
+            raise TimeoutError(f"Orders or close record not ready for {business_date}") from error
         time.sleep(min(60, remaining))

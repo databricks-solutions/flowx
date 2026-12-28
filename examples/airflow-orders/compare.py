@@ -70,27 +70,33 @@ def check_arrivals():
     batch = SHADOW / FIRST
     close = batch / "close.json"
     orders = batch / "orders.json"
-    close.unlink()
-    with patch("time.monotonic", side_effect=[0, 3600]):
-        try:
-            run_candidate(FIRST)
-        except TimeoutError as error:
-            assert FIRST in str(error)
+    partial = '{"business_date":'
+    for content in (None, partial):
+        if content is None:
+            close.unlink()
         else:
-            raise AssertionError("A neighboring close must not release the batch")
-    assert not (batch / "bronze.json").exists()
-
-    close.write_bytes((BASELINE / FIRST / "close.json").read_bytes())
+            close.write_text(content)
+        with patch("time.monotonic", side_effect=[0, 3600]):
+            try:
+                run_candidate(FIRST)
+            except TimeoutError as error:
+                assert FIRST in str(error)
+            else:
+                raise AssertionError("A missing or incomplete close must not release the batch")
+        assert not (batch / "bronze.json").exists()
     orders.unlink()
 
     def deliver(delay):
         assert delay == 60 and not (batch / "bronze.json").exists()
-        orders.write_bytes((BASELINE / FIRST / "orders.json").read_bytes())
+        if close.read_text() == partial:
+            close.write_bytes((BASELINE / FIRST / "close.json").read_bytes())
+        else:
+            orders.write_bytes((BASELINE / FIRST / "orders.json").read_bytes())
 
     with patch("time.sleep", side_effect=deliver) as sleep:
         run_candidate(FIRST)
-        sleep.assert_called_once()
-    print("PASS: missing close timed out, late orders released only their own date")
+        assert sleep.call_count == 2
+    print("PASS: missing close timed out, partial close retried, late orders released only their own date")
 
 
 def main():

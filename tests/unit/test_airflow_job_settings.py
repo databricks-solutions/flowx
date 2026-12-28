@@ -104,8 +104,10 @@ def test_verified_job_waits_for_cutover(tmp_path: Path) -> None:
     assert "Plan the Airflow cutover" in setup
     assert "flowx_deployment_root" in setup
     config = yaml.safe_load((tmp_path / "bundle" / "databricks.yml").read_text())
-    assert "default" not in config["variables"]["flowx_deployment_root"]
-    assert "flowx_deployment_root" in config["targets"]["dev"]["variables"]
+    assert config["variables"]["flowx_deployment_root"]["default"] == (
+        "/Workspace/Users/${workspace.current_user.userName}/.bundle"
+    )
+    assert "workspace" not in config["targets"]["dev"]
     for target in ("staging", "prod"):
         assert config["targets"][target]["workspace"]["root_path"] == (
             "${var.flowx_deployment_root}/${bundle.name}/${bundle.target}"

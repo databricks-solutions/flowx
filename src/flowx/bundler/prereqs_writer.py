@@ -477,9 +477,12 @@ def render_setup_md(prereqs: Prereqs, *, bundle_name: str, airflow_bundle: bool 
     if airflow_bundle:
         lines.extend(
             [
-                "Development uses your workspace home. For staging and production, set `flowx_deployment_root` "
-                "to a stable workspace directory owned by the release identity. The bundle appends its name "
-                "and target. Validate with `databricks bundle validate --strict -t staging "
+                "Staging and production default to the deployer's workspace home under `.bundle`. "
+                "On upgrades, use the original deployer or set `flowx_deployment_root` to the original base directory. "
+                "For a new deployment, choose a restricted directory owned by the release identity. "
+                "Avoid broadly writable paths under `/Workspace/Shared`. "
+                "The bundle appends its name and target. To override the base, validate with "
+                "`databricks bundle validate --strict -t staging "
                 '--var "flowx_deployment_root=$RELEASE_ROOT"` and supply the same value at deployment. '
                 "Preserve the existing state path when updating a deployment to avoid creating duplicate jobs.",
                 "",

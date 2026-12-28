@@ -51,7 +51,7 @@ flowchart TD
 
 The [source](dags/orders.py) uses an external caller to run the DAGs in order. [baseline.py](baseline.py) performs that role locally. flowx preserves each DAG boundary. The reviewed parent owns the cross-job order that the external caller previously supplied. Keep the children unscheduled and run only the parent during a replay.
 
-The added wait makes a caller assumption explicit. Publish the order file first and the immutable close record last. The parent looks only in the requested date directory. A missing file causes a retry within the current attempt. Malformed JSON, a wrong close date or a permissions error fails the check. The publish step checks the date, count and cents again. Polling occupies compute, and a Jobs retry can restart the one-hour clock. Use an external readiness signal or a short fail-and-repair policy for long waits.
+The added wait makes a caller assumption explicit. Publish the order file first and the immutable close record last. The parent looks only in the requested date directory. A missing file or an incomplete JSON close record causes another check within the same one-hour deadline. A wrong close date or a permissions error fails immediately. The publish step checks the date, count and cents again. Polling occupies compute, and a Jobs retry can restart the one-hour clock. Use an external readiness signal or a short fail-and-repair policy for long waits.
 
 For a 06:00 Airflow schedule followed by a dated S3 wildcard, resolve the logical date using the source timetable before passing it to the parent. This fixture uses one fixed filename per date. A [file arrival trigger](https://docs.databricks.com/aws/en/jobs/file-arrival-triggers) watches a directory recursively and cannot express that wildcard or deadline. A [SQL condition](https://docs.databricks.com/aws/en/jobs/trigger-sql-conditions) decides whether an event starts a run. A query returning a single row containing zero still passes a row-existence check.
 
@@ -69,7 +69,7 @@ Run December 2 first and then backfill December 1. Order A appears on both dates
 
 | Scenario | Required result |
 | --- | --- |
-| Missing close, then late orders | A neighboring close cannot release the batch. The local test advances the clock by an hour and verifies no bronze output. With a valid close and delayed orders, it injects the file on the first simulated poll. |
+| Missing or incomplete close, then late orders | A neighboring close cannot release the batch. The local test advances the clock by an hour and verifies no bronze output. It then completes a partial close and delivers the orders on separate polls. |
 | Original DAGs and generated notebooks | Identical bronze, silver and gold JSON on both dates, plus agreement with the supplied close records. |
 | Wrong close date with matching totals, then wrong total with a matching date | A mismatched date blocks initial publication. A mismatched total leaves previously published gold unchanged. A corrected retry succeeds. |
 | Duplicate delivery and replay | One copy of order B. Replaying December 1 preserves the exact gold bytes and leaves December 2 untouched. |

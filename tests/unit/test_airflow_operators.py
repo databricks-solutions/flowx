@@ -524,6 +524,33 @@ def test_datetime_sensor_becomes_wait_until_task():
     compile(src, "<wait>", "exec")
 
 
+@pytest.mark.parametrize("inherited", [True, False])
+def test_datetime_wait_only_requires_a_resolvable_timeout(inherited):
+    defaults = "{'poke_interval': POLL_SECONDS}" if inherited else "{}"
+    arguments = "" if inherited else ", poke_interval=POLL_SECONDS"
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.date_time import DateTimeSensor\n"
+        "from settings import POLL_SECONDS\n"
+        f"with DAG(dag_id='d', default_args={defaults}):\n"
+        f"    wait = DateTimeSensor(task_id='wait', target_time='2026-01-01T00:00:00+00:00', timeout=90{arguments})\n"
+    )
+    wait = _by_key(pipeline)["wait"]
+    assert isinstance(wait, NotebookActivity)
+    assert "TIMEOUT = 90" in wait.generated_source
+    assert pipeline.reconciliation_status == "verified"
+
+
+def test_datetime_wait_requires_a_resolvable_deadline():
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.date_time import DateTimeSensor\n"
+        "with DAG(dag_id='d'):\n"
+        "    wait = DateTimeSensor(task_id='wait', target_time='2026-01-01T00:00:00+00:00', timeout=deadline())\n"
+    )
+    assert isinstance(_by_key(pipeline)["wait"], PlaceholderActivity)
+
+
 def test_time_delta_sensor_is_retained_as_manual_placeholder():
     p = _load(
         "from datetime import timedelta\n"
@@ -2403,6 +2430,36 @@ def test_sensor_duration_rejects_invalid_nested_factors(factor):
     )
     assert pipeline.schedule is None
     assert isinstance(_by_key(pipeline)["wait"], PlaceholderActivity)
+
+
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_file_sensor_waits_for_files_in_directories_with_or_without_a_slash(monkeypatch, suffix):
+    folder = "/Volumes/main/landing/orders" + suffix
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        "with DAG(dag_id='orders', schedule='@daily'):\n"
+        f"    gate = FileSensor(task_id='gate', filepath={folder!r})\n"
+    )
+    nested = SimpleNamespace(isFile=lambda: False, path="dbfs:/Volumes/main/landing/orders/late/")
+    order = SimpleNamespace(isFile=lambda: True, path=nested.path + "order.json")
+    listings = {folder: [nested], nested.path: []}
+    utilities = SimpleNamespace(fs=SimpleNamespace(ls=listings.__getitem__))
+    pauses = []
+
+    def deliver(delay):
+        pauses.append(delay)
+        assert len(pauses) == 1
+        listings[nested.path] = [order]
+
+    monkeypatch.setattr("time.sleep", deliver)
+    namespace = {"dbutils": utilities}
+    exec(_by_key(pipeline)["gate"].generated_source, namespace)
+    assert pauses == [60]
+    listings[folder] = [order]
+    assert namespace["_path_exists"](folder)
+    listings[folder] = []
+    assert not namespace["_path_exists"](folder)
 
 
 def test_specific_close_key_retains_poll_interval_and_deadline(monkeypatch):

@@ -2162,10 +2162,8 @@ def _build_databricks_yml(
     }
     if airflow_bundle:
         variables["flowx_deployment_root"] = {
-            "description": "Stable workspace directory for staging and production, owned by the release identity."
-        }
-        config["targets"]["dev"]["variables"] = {
-            "flowx_deployment_root": "/Workspace/Users/${workspace.current_user.userName}/.bundle"
+            "description": "Staging and production base directory. Keep the existing path on upgrades.",
+            "default": "/Workspace/Users/${workspace.current_user.userName}/.bundle",
         }
         for target in ("staging", "prod"):
             config["targets"][target]["workspace"] = {
