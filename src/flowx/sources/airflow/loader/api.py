@@ -23,7 +23,6 @@ from flowx.sources.airflow.loader.dag_discovery import (
     might_contain_dags,
 )
 from flowx.sources.airflow.loader.lowering import _load_airflow_module
-from flowx.sources.airflow.loader.reconcile import pause_unfinished_schedule
 from flowx.sources.airflow.source_tree import source_files
 from flowx.utils import to_lowercase_key
 
@@ -192,7 +191,6 @@ def _replace_excluded_dag_references(pipelines: list[Pipeline], excluded: set[st
             pipeline.not_translatable.append(entry)
             if pipeline.reconciliation_status != "failed":
                 pipeline.reconciliation_status = "verified_with_gaps"
-            pause_unfinished_schedule(pipeline)
             pipeline.audit["agentic_count"] = int(pipeline.audit.get("agentic_count", 0)) + 1
             pipeline.audit["deterministic_count"] = max(0, int(pipeline.audit.get("deterministic_count", 0)) - 1)
 

@@ -12,6 +12,38 @@ from flowx.models.ir import (
 from flowx.sources.airflow import operators as ops
 
 
+def cosmos_review_reason(arguments: dict[str, ast.expr]) -> str | None:
+    """Flags Cosmos graphs whose node selection or test placement needs a rendered graph.
+
+    Args:
+        arguments: Static keyword arguments of the Cosmos construct.
+
+    Returns:
+        Review guidance when a whole-project factory would change the graph.
+    """
+    render = arguments.get("render_config")
+    if render is None or (isinstance(render, ast.Constant) and render.value is None):
+        return None
+    if (
+        isinstance(render, ast.Call)
+        and ast.unparse(render.func).split(".")[-1] == "RenderConfig"
+        and not render.args
+        and all(_whole_project_setting(keyword) for keyword in render.keywords)
+    ):
+        return None
+    return (
+        f"Review Cosmos render_config={ast.unparse(render)}. Compare selected node IDs and test dependencies "
+        "with the rendered Cosmos graph before generating tasks. A full dbt manifest can include unselected nodes."
+    )
+
+
+def _whole_project_setting(keyword: ast.keyword) -> bool:
+    """Checks that the factory preserves this option without pruning or moving tests."""
+    if keyword.arg == "test_behavior":
+        return ast.unparse(keyword.value).split(".")[-2:] == ["TestBehavior", "AFTER_EACH"]
+    return keyword.arg in {"select", "exclude"} and ops.literal_value(keyword.value) == []
+
+
 def _build_dbt_factory(
     task_id: str,
     task_key: str,

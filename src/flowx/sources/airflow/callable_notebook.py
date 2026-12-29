@@ -334,7 +334,7 @@ def render_definitions(func: ast.FunctionDef, source: str, *, note: str) -> str:
         if segment:
             import_segments.append(segment)
     lines.append("import json")
-    lines.extend(sorted(import_segments))
+    lines.extend(sorted(segment for segment in import_segments if segment != "import json"))
     lines.append("")
 
     # 2. Carried helper defs / constants, in module source order.
@@ -426,18 +426,27 @@ _TASK_CONTEXT_PARAMS: frozenset[str] = frozenset(
     }
 )
 _XCOM_METHODS: frozenset[str] = frozenset({"xcom_pull", "xcom_push"})
+_LOCAL_NAMESPACE_ACCESS = frozenset({"locals", "vars", "dir", "eval", "exec", "currentframe", "_getframe", "f_locals"})
+
+
+def _uses_keyword_context(function: ast.FunctionDef, parameter: str) -> bool:
+    """Checks for direct references and indirect access to the callable's local namespace."""
+    for node in ast.walk(function):
+        if isinstance(node, ast.Name) and (node.id == parameter or node.id in _LOCAL_NAMESPACE_ACCESS):
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in _LOCAL_NAMESPACE_ACCESS:
+            return True
+    return False
 
 
 def task_context_reason(func: ast.FunctionDef) -> str | None:
     """Returns a short reason if *func* depends on Airflow task context / XCom, else None.
 
-    Detects a ``**context`` / ``**kwargs`` catch-all (Airflow passes the whole templated context
-    dict there), a ``ti`` / ``task_instance`` parameter, and ``xcom_pull`` / ``xcom_push`` calls.
-    These make the callable unrunnable as a plain notebook, so the caller routes it to a placeholder
-    for manual/agentic translation rather than emitting code that fails at runtime.
+    Airflow supplies context through named parameters or a catch-all keyword argument.
+    A callable can run unchanged when it accepts extra keywords but never uses them.
     """
     args = func.args
-    if args.kwarg is not None:
+    if args.kwarg is not None and _uses_keyword_context(func, args.kwarg.arg):
         return f"callable takes **{args.kwarg.arg} (Airflow task context)"
     named = {a.arg for a in (args.posonlyargs + args.args + args.kwonlyargs)}
     hit = sorted(named & _TASK_CONTEXT_PARAMS)

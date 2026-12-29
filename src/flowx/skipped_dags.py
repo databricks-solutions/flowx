@@ -191,7 +191,7 @@ def without_skipped_dag_references(
                 "rationale": f"reconciliation_status_{updated['reconciliation_status']}",
                 "message": (
                     "The job's schedule is emitted paused because the migration has open gaps or placeholder "
-                    "tasks. Unpause it once every task is converted and checked."
+                    "tasks. Verify outputs, pause Airflow and drain active runs before cutover."
                 ),
             },
         ]

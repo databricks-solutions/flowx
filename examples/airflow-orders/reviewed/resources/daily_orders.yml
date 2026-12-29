@@ -1,0 +1,43 @@
+resources:
+  jobs:
+    daily_orders:
+      name: daily_orders
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      parameters:
+        - name: root
+          default: ""
+        - name: business_date
+          default: ""
+      tasks:
+        - task_key: wait_for_batch
+          notebook_task:
+            notebook_path: ../src/wait_for_batch.py
+            base_parameters:
+              root: "{{job.parameters.root}}"
+              business_date: "{{job.parameters.business_date}}"
+        - task_key: ingest
+          depends_on:
+            - task_key: wait_for_batch
+          run_job_task:
+            job_id: ${resources.jobs.ingest_orders.id}
+            job_parameters:
+              root: "{{job.parameters.root}}"
+              business_date: "{{job.parameters.business_date}}"
+        - task_key: transform
+          depends_on:
+            - task_key: ingest
+          run_job_task:
+            job_id: ${resources.jobs.transform_orders.id}
+            job_parameters:
+              root: "{{job.parameters.root}}"
+              business_date: "{{job.parameters.business_date}}"
+        - task_key: publish
+          depends_on:
+            - task_key: transform
+          run_job_task:
+            job_id: ${resources.jobs.publish_orders.id}
+            job_parameters:
+              root: "{{job.parameters.root}}"
+              business_date: "{{job.parameters.business_date}}"

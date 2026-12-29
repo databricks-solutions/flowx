@@ -1,0 +1,29 @@
+- task_key: choose_validation
+  depends_on:
+    - task_key: transform
+  condition_task:
+    left: "{{job.parameters.run_full_validation}}"
+    op: EQUAL_TO
+    right: "true"
+
+- task_key: validate_orders
+  depends_on:
+    - task_key: choose_validation
+      outcome: "true"
+  notebook_task:
+    notebook_path: ../src/validate_orders.py
+
+- task_key: skip_full_validation
+  depends_on:
+    - task_key: choose_validation
+      outcome: "false"
+  notebook_task:
+    notebook_path: ../src/skip_full_validation.py
+
+- task_key: reconcile_delta
+  depends_on:
+    - task_key: validate_orders
+    - task_key: skip_full_validation
+  run_if: NONE_FAILED
+  notebook_task:
+    notebook_path: ../src/reconcile_delta.py

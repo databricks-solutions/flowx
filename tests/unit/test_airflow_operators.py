@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -112,9 +113,38 @@ def test_python_callable_carries_annotated_module_constant():
     assert "LIMIT: int = 7" in _by_key(p)["work"].generated_source
 
 
+def test_python_operator_ignores_unused_context():
+    pipeline = _load(
+        "import json\n"
+        "from airflow import DAG\n"
+        "from airflow.operators.python import PythonOperator\n"
+        "def work(amount, **_context):\n    return json.dumps(amount * 2)\n"
+        "with DAG(dag_id='d') as dag:\n"
+        "    t = PythonOperator(task_id='work', python_callable=work, op_kwargs={'amount': 10})\n"
+    )
+    task = _by_key(pipeline)["work"]
+    assert isinstance(task, NotebookActivity)
+    assert task.generated_source.count("import json") == 1
+    assert "result = work(**op_kwargs)" in task.generated_source
+    assert task.base_parameters == {"__flowx_op_kwargs": '{"amount": 10}'}
+
+
+@pytest.mark.parametrize(
+    "expression",
+    ["locals()", "vars()", "eval('context')", "dict(**context)", "(lambda: context['ds'])()"],
+)
+def test_python_operator_with_indirect_context_access_requires_review(expression):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.operators.python import PythonOperator\n"
+        f"def work(**context):\n    return {expression}\n"
+        "with DAG(dag_id='d') as dag:\n"
+        "    t = PythonOperator(task_id='work', python_callable=work)\n"
+    )
+    assert isinstance(_by_key(pipeline)["work"], PlaceholderActivity)
+
+
 def test_python_operator_with_context_kwarg_becomes_placeholder():
-    # A callable taking **context can't run without the Airflow runtime; route to a gap
-    # rather than emitting a notebook that fails at runtime.
     p = _load(
         "from airflow import DAG\n"
         "from airflow.operators.python import PythonOperator\n"
@@ -356,14 +386,15 @@ def test_copy_into_operator_becomes_sql_task():
     assert "COPY INTO bronze.raw" in task.sql
 
 
-def test_table_sensor_lifts_to_table_update_trigger():
+@pytest.mark.parametrize("arguments", ["", ", depends_on_past=False, execution_timeout=None"])
+def test_table_sensor_lifts_to_table_update_trigger(arguments):
     p = _load(
         "from airflow import DAG\n"
         "from airflow.providers.databricks.sensors.databricks_partition import DatabricksPartitionSensor\n"
         "from airflow.operators.python import PythonOperator\n"
         "def w():\n    pass\n"
         "with DAG(dag_id='d') as dag:\n"
-        "    wait = DatabricksPartitionSensor(task_id='wait', table_name='main.silver.events')\n"
+        f"    wait = DatabricksPartitionSensor(task_id='wait', table_name='main.silver.events'{arguments})\n"
         "    go = PythonOperator(task_id='go', python_callable=w)\n"
         "    wait >> go\n"
     )
@@ -372,7 +403,7 @@ def test_table_sensor_lifts_to_table_update_trigger():
         "kind": "table_update",
         "table_names": ["main.silver.events"],
         "condition": "ANY_UPDATED",
-        "pause_status": "UNPAUSED",
+        "pause_status": "PAUSED",
     }
 
 
@@ -424,6 +455,7 @@ def test_external_task_sensor_becomes_manual_cross_dag_placeholder():
     task = _by_key(p)["wait_up"]
     assert isinstance(task, PlaceholderActivity)
     assert "logical run" in task.comment
+    assert "do not match business dates" in task.comment
 
 
 def test_http_sensor_with_relative_endpoint_becomes_placeholder():
@@ -491,6 +523,33 @@ def test_datetime_sensor_becomes_wait_until_task():
     assert "datetime.fromisoformat" in src
     assert "2026-01-01T00:00:00+00:00" in src
     compile(src, "<wait>", "exec")
+
+
+@pytest.mark.parametrize("inherited", [True, False])
+def test_datetime_wait_only_requires_a_resolvable_timeout(inherited):
+    defaults = "{'poke_interval': POLL_SECONDS}" if inherited else "{}"
+    arguments = "" if inherited else ", poke_interval=POLL_SECONDS"
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.date_time import DateTimeSensor\n"
+        "from settings import POLL_SECONDS\n"
+        f"with DAG(dag_id='d', default_args={defaults}):\n"
+        f"    wait = DateTimeSensor(task_id='wait', target_time='2026-01-01T00:00:00+00:00', timeout=90{arguments})\n"
+    )
+    wait = _by_key(pipeline)["wait"]
+    assert isinstance(wait, NotebookActivity)
+    assert "TIMEOUT = 90" in wait.generated_source
+    assert pipeline.reconciliation_status == "verified"
+
+
+def test_datetime_wait_requires_a_resolvable_deadline():
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.date_time import DateTimeSensor\n"
+        "with DAG(dag_id='d'):\n"
+        "    wait = DateTimeSensor(task_id='wait', target_time='2026-01-01T00:00:00+00:00', timeout=deadline())\n"
+    )
+    assert isinstance(_by_key(pipeline)["wait"], PlaceholderActivity)
 
 
 def test_time_delta_sensor_is_retained_as_manual_placeholder():
@@ -623,9 +682,11 @@ def test_structural_only_dag_emits_completion_sentinel():
 def test_cosmos_dbt_task_group_becomes_dbt_factory():
     p = _load(
         "from airflow import DAG\n"
-        "from cosmos import DbtTaskGroup, ProjectConfig, ProfileConfig\n"
+        "from cosmos import DbtTaskGroup, ProjectConfig, ProfileConfig, RenderConfig\n"
+        "from cosmos.constants import TestBehavior\n"
         "with DAG(dag_id='d') as dag:\n"
         "    dbt = DbtTaskGroup(group_id='t', project_config=ProjectConfig('/opt/proj'),\n"
+        "                       render_config=RenderConfig(test_behavior=TestBehavior.AFTER_EACH),\n"
         "                       profile_config=ProfileConfig(profile_name='p', target_name='prod'))\n"
     )
     task = _by_key(p)["t"]
@@ -872,7 +933,7 @@ def test_file_sensor_lifts_to_file_arrival_trigger():
         "    wait >> go\n"
     )
     assert set(_by_key(p)) == {"go"}  # sensor is not a task
-    assert p.schedule == {"kind": "file_arrival", "url": "s3://landing/in/", "pause_status": "UNPAUSED"}
+    assert p.schedule == {"kind": "file_arrival", "url": "s3://landing/in/", "pause_status": "PAUSED"}
 
 
 def test_s3_sensor_trigger_combines_bucket_and_relative_key():
@@ -886,7 +947,7 @@ def test_s3_sensor_trigger_combines_bucket_and_relative_key():
     assert p.schedule == {
         "kind": "file_arrival",
         "url": "s3://landing/incoming/",
-        "pause_status": "UNPAUSED",
+        "pause_status": "PAUSED",
     }
 
 
@@ -1458,7 +1519,7 @@ def test_timedelta_schedule_becomes_periodic():
         "with DAG(dag_id='d', schedule_interval=timedelta(days=2)) as dag:\n"
         "    pass\n"
     )
-    assert p.schedule == {"kind": "periodic", "interval": 2, "unit": "DAYS", "pause_status": "UNPAUSED"}
+    assert p.schedule == {"kind": "periodic", "interval": 2, "unit": "DAYS", "pause_status": "PAUSED"}
 
 
 def test_subhour_timedelta_schedule_becomes_quartz_cron():
@@ -1472,13 +1533,13 @@ def test_subhour_timedelta_schedule_becomes_quartz_cron():
         "kind": "schedule",
         "quartz_cron_expression": "0 0/30 * * * ?",
         "timezone_id": "UTC",
-        "pause_status": "UNPAUSED",
+        "pause_status": "PAUSED",
     }
 
 
 def test_continuous_schedule_becomes_continuous_job_mode():
     p = _load("from airflow import DAG\nwith DAG(dag_id='d', schedule='@continuous') as dag:\n    pass\n")
-    assert p.schedule == {"kind": "continuous", "pause_status": "UNPAUSED"}
+    assert p.schedule == {"kind": "continuous", "pause_status": "PAUSED"}
 
 
 def test_dag_timezone_extracted_into_cron_schedule():
@@ -2313,3 +2374,272 @@ def test_string_constant_rebuilt_from_itself_keeps_its_value(tmp_path: Path, upd
 
     assert isinstance(task, NotebookActivity)
     assert "ls /data/raw" in task.generated_source
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "bucket_key='s3://landing/orders/{{ ds }}/*.json', wildcard_match=True",
+        "bucket_key='s3://landing/orders/*.json'",
+        "bucket_name=bucket(), bucket_key='orders/'",
+        "bucket_key='s3://landing/orders/', soft_fail=True",
+        "bucket_key='s3://landing/orders/', check_fn=is_closed",
+        "bucket_key='s3://landing/orders/', timeout=get_timeout()",
+        "bucket_key='s3://landing/orders/', poke_interval=0",
+    ],
+)
+@pytest.mark.parametrize("schedule", ["None", "'0 6 * * *'"])
+def test_sensor_cannot_drop_a_predicate_or_invent_a_deadline(arguments, schedule):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "from airflow.operators.bash import BashOperator\n"
+        f"with DAG(dag_id='orders', schedule={schedule}):\n"
+        "    publish = BashOperator(task_id='publish', bash_command='echo publish')\n"
+        f"    wait = S3KeySensor(task_id='wait', {arguments})\n"
+        "    wait >> publish\n"
+    )
+    if schedule == "None":
+        assert pipeline.schedule is None
+    else:
+        assert pipeline.schedule["kind"] == "schedule"
+        assert pipeline.schedule["pause_status"] == "PAUSED"
+    assert isinstance(_by_key(pipeline)["wait"], PlaceholderActivity)
+    assert [item.task_key for item in _by_key(pipeline)["publish"].depends_on] == ["wait"]
+
+
+@pytest.mark.parametrize("timeout", ["60 * 60 * 24", "24 * (60 * 60)"])
+def test_sensor_duration_accepts_nested_integer_products(timeout):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "with DAG(dag_id='orders', schedule='@daily'):\n"
+        f"    wait = S3KeySensor(task_id='wait', bucket_key='s3://landing/orders/', timeout={timeout})\n"
+    )
+    wait = _by_key(pipeline)["wait"]
+    assert isinstance(wait, NotebookActivity)
+    assert "TIMEOUT = 86400" in wait.generated_source
+
+
+@pytest.mark.parametrize("factor", ["0", "-1", "True", "0.5", "hours()"])
+def test_sensor_duration_rejects_invalid_nested_factors(factor):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        "with DAG(dag_id='orders'):\n"
+        f"    wait = FileSensor(task_id='wait', filepath='/data/orders/', timeout=60 * ({factor} * 24))\n"
+    )
+    assert pipeline.schedule is None
+    assert isinstance(_by_key(pipeline)["wait"], PlaceholderActivity)
+
+
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_file_sensor_waits_for_files_in_directories_with_or_without_a_slash(monkeypatch, suffix):
+    folder = "/Volumes/main/landing/orders" + suffix
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        "with DAG(dag_id='orders', schedule='@daily'):\n"
+        f"    gate = FileSensor(task_id='gate', filepath={folder!r})\n"
+    )
+    nested = SimpleNamespace(isFile=lambda: False, path="dbfs:/Volumes/main/landing/orders/late/")
+    order = SimpleNamespace(isFile=lambda: True, path=nested.path + "order.json")
+    listings = {folder: [nested], nested.path: []}
+    utilities = SimpleNamespace(fs=SimpleNamespace(ls=listings.__getitem__))
+    pauses = []
+
+    def deliver(delay):
+        pauses.append(delay)
+        assert len(pauses) == 1
+        listings[nested.path] = [order]
+
+    monkeypatch.setattr("time.sleep", deliver)
+    namespace = {"dbutils": utilities}
+    exec(_by_key(pipeline)["gate"].generated_source, namespace)
+    assert pauses == [60]
+    listings[folder] = [order]
+    assert namespace["_path_exists"](folder)
+    listings[folder] = []
+    assert not namespace["_path_exists"](folder)
+
+
+def test_specific_close_key_retains_poll_interval_and_deadline(monkeypatch):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "with DAG(dag_id='orders', default_args={'poke_interval': 0.5}):\n"
+        "    wait = S3KeySensor(task_id='wait', bucket_key='s3://landing/close.json', timeout=60 * 60)\n"
+    )
+    assert pipeline.schedule is None
+    source = _by_key(pipeline)["wait"].generated_source
+    assert "POKE_INTERVAL = 0.5" in source
+    assert "TIMEOUT = 3600" in source
+    pauses = []
+    monkeypatch.setattr("time.sleep", pauses.append)
+    key = "s3://landing/close.json"
+    wrong_key = SimpleNamespace(isFile=lambda: True, path=f"{key}/other.json")
+    close = SimpleNamespace(isFile=lambda: True, path=key)
+    listings = iter([[], [wrong_key], [close]])
+    utilities = SimpleNamespace(fs=SimpleNamespace(ls=lambda path: next(listings)))
+    exec(source, {"dbutils": utilities})
+    assert pauses == [0.5, 0.5]
+
+
+@pytest.mark.parametrize(
+    "extra_defaults",
+    [
+        "",
+        "'start_date': datetime(2024, 1, 1),",
+        "'depends_on_past': False,",
+        "'depends_on_past': None,",
+        "'execution_timeout': None,",
+    ],
+)
+def test_common_dag_defaults_allow_a_root_sensor_trigger_and_apply_to_downstream_tasks(extra_defaults):
+    pipeline = _load(
+        "from datetime import datetime, timedelta\n"
+        "from airflow import DAG\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "with DAG(dag_id='orders', schedule=None, default_args={\n"
+        f"    {extra_defaults} 'owner': 'data', 'email': ['data@example.com'], 'email_on_retry': False,\n"
+        "    'retries': 2, 'retry_delay': timedelta(minutes=5), 'email_on_failure': True}):\n"
+        "    wait = S3KeySensor(task_id='wait', bucket_key='s3://landing/orders/')\n"
+        "    publish = BashOperator(task_id='publish', bash_command='echo publish')\n"
+        "    wait >> publish\n"
+    )
+    assert pipeline.schedule == {"kind": "file_arrival", "url": "s3://landing/orders/", "pause_status": "PAUSED"}
+    assert pipeline.email_notifications == {"on_failure": ["data@example.com"]}
+    assert pipeline.tags["airflow_owner"] == "data"
+    assert "wait" not in _by_key(pipeline)
+    publish = _by_key(pipeline)["publish"]
+    assert publish.max_retries == 2
+    assert publish.min_retry_interval_millis == 300000
+    if "start_date" not in extra_defaults:
+        assert pipeline.reconciliation_status == "verified"
+
+
+@pytest.mark.parametrize("dependency", ["True", "get_dependency()"])
+def test_active_or_unresolved_cross_run_dependency_keeps_the_sensor(dependency):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        f"with DAG(dag_id='orders', default_args={{'depends_on_past': {dependency}}}):\n"
+        "    gate = FileSensor(task_id='gate', filepath='/Volumes/main/landing/orders/')\n"
+    )
+    assert pipeline.schedule is None
+    assert "gate" in _by_key(pipeline)
+
+
+def test_inherited_execution_timeout_applies_to_the_sensor():
+    pipeline = _load(
+        "from datetime import timedelta\n"
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        "with DAG(dag_id='orders', default_args={'execution_timeout': timedelta(minutes=5)}):\n"
+        "    gate = FileSensor(task_id='gate', filepath='/Volumes/main/landing/orders/')\n"
+    )
+    assert pipeline.schedule is None
+    assert _by_key(pipeline)["gate"].timeout_seconds == 300
+
+
+@pytest.mark.parametrize("inherited", [True, False])
+def test_explicit_poke_interval_prevents_lifting_even_at_the_default_value(inherited):
+    defaults = "{'owner': 'data', 'poke_interval': 60}" if inherited else "{'owner': 'data'}"
+    arguments = "" if inherited else ", poke_interval=60"
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        f"with DAG(dag_id='orders', default_args={defaults}):\n"
+        f"    wait = FileSensor(task_id='wait', filepath='/Volumes/main/raw/orders/'{arguments})\n"
+    )
+    assert pipeline.schedule is None
+    assert "POKE_INTERVAL = 60" in _by_key(pipeline)["wait"].generated_source
+
+
+@pytest.mark.parametrize(
+    "defaults", ["{'soft_fail': True}", "{'retries': get_retries()}", "{'execution_timeout': limit()}"]
+)
+def test_inherited_sensor_policy_requiring_review_blocks_lifting(defaults):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        f"with DAG(dag_id='orders', default_args={defaults}):\n"
+        "    gate = FileSensor(task_id='gate', filepath='/Volumes/main/landing/orders/')\n"
+    )
+    assert pipeline.schedule is None
+    assert isinstance(_by_key(pipeline)["gate"], PlaceholderActivity)
+
+
+def test_dynamic_sql_cannot_be_reduced_to_table_existence():
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.common.sql.sensors.sql import SqlSensor\n"
+        "with DAG(dag_id='orders'):\n"
+        "    gate = SqlSensor(task_id='gate', table_name='main.orders.closed', sql=build_query())\n"
+    )
+    assert pipeline.schedule is None
+    assert isinstance(_by_key(pipeline)["gate"], PlaceholderActivity)
+
+
+def test_independent_sensor_roots_remain_separate_tasks():
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "with DAG(dag_id='orders'):\n"
+        "    left = S3KeySensor(task_id='left', bucket_key='s3://landing/left/')\n"
+        "    right = S3KeySensor(task_id='right', bucket_key='s3://landing/right/')\n"
+        "    publish = BashOperator(task_id='publish', bash_command='echo publish')\n"
+        "    [left, right] >> publish\n"
+    )
+    assert pipeline.schedule is None
+    assert {item.task_key for item in _by_key(pipeline)["publish"].depends_on} == {"left", "right"}
+
+
+def test_sql_sensor_polls_until_first_cell_is_truthy(monkeypatch):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from datetime import timedelta\n"
+        "from airflow.providers.common.sql.sensors.sql import SqlSensor\n"
+        "with DAG(dag_id='orders'):\n"
+        "    wait = SqlSensor(task_id='wait', sql='SELECT ready FROM closes', timeout=timedelta(hours=1))\n"
+    )
+    results = iter([[], [(0, 1)], [(None,)], [("",)], [("0",)]])
+    pauses = []
+    monkeypatch.setattr("time.sleep", pauses.append)
+    spark = SimpleNamespace(sql=lambda query: SimpleNamespace(take=lambda count: next(results)))
+    namespace = {"spark": spark}
+    exec(_by_key(pipeline)["wait"].generated_source, namespace)
+    assert pauses == [60] * 4
+    assert namespace["TIMEOUT"] == 3600
+
+
+@pytest.mark.parametrize(
+    "render_config",
+    [
+        "RenderConfig(select=['stg_orders'])",
+        "RenderConfig(exclude=['tag:experimental'])",
+        "RenderConfig(selector='nightly')",
+        "RenderConfig(test_behavior=TestBehavior.NONE)",
+        "RenderConfig(**settings)",
+        "config_from_environment()",
+    ],
+)
+def test_scoped_cosmos_group_cannot_run_the_whole_manifest(render_config):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.operators.bash import BashOperator\n"
+        "from cosmos import DbtTaskGroup, ProjectConfig, RenderConfig\n"
+        "with DAG(dag_id='orders'):\n"
+        "    ingest = BashOperator(task_id='ingest', bash_command='echo ingest')\n"
+        "    transform = DbtTaskGroup(group_id='transform', project_config=ProjectConfig('/orders'), "
+        f"render_config={render_config})\n"
+        "    publish = BashOperator(task_id='publish', bash_command='echo publish')\n"
+        "    ingest >> transform >> publish\n"
+    )
+    tasks = _by_key(pipeline)
+    assert isinstance(tasks["transform"], PlaceholderActivity)
+    assert "Cosmos" in tasks["transform"].comment
+    assert tasks["transform"].depends_on[0].task_key == "ingest"
+    assert tasks["publish"].depends_on[0].task_key == "transform"

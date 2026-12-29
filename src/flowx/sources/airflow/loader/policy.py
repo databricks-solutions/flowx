@@ -129,8 +129,17 @@ def _retry_email_is_active(visitor: _DagVisitor) -> bool:
     return False
 
 
+def cross_run_dependency_disabled(value: ast.expr | None) -> bool:
+    """Returns whether depends_on_past is explicitly disabled."""
+    return isinstance(value, ast.Constant) and (value.value is False or value.value is None)
+
+
 def _dag_setting_disposition(name: str, visitor: _DagVisitor) -> dict[str, str] | None:
     """Classifies recognized DAG settings as mapped, intentional no-ops, or runtime gaps."""
+    if name == "default_args.poke_interval":
+        sensors = {operator for _, operator, _ in visitor.operators.values() if "Sensor" in operator}
+        if sensors and sensors <= ops.DATETIME_SENSORS:
+            return {"status": "ignored", "rationale": "datetime_wait_uses_fixed_clock_checks"}
     if name not in _RECOGNIZED_DAG_SETTINGS:
         return {
             "status": "gap",
@@ -218,7 +227,7 @@ def _dag_setting_disposition(name: str, visitor: _DagVisitor) -> dict[str, str] 
         }
     if name == "default_args.depends_on_past":
         value = visitor.default_args.get("depends_on_past")
-        if isinstance(value, ast.Constant) and value.value in {False, None}:
+        if cross_run_dependency_disabled(value):
             return {
                 "status": "ignored",
                 "rationale": "disabled_cross_run_dependency_has_no_runtime_effect",

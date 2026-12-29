@@ -55,6 +55,25 @@ def _job(output: Path, name: str) -> dict:
     return document["resources"]["jobs"][name]
 
 
+@pytest.mark.parametrize("manual_first", [False, True])
+def test_cutover_lists_every_paused_job_in_a_combined_bundle(tmp_path: Path, manual_first: bool) -> None:
+    files = {
+        "daily.py": _GOOD.replace("'good'", "'daily'"),
+        "weekly.py": _GOOD.replace("'good'", "'weekly'").replace("'@daily'", "'@weekly'"),
+    }
+    if manual_first:
+        files = {"adhoc.py": _GOOD.replace("'good'", "'adhoc'").replace("'@daily'", "None"), **files}
+    output = _convert(tmp_path, files)
+
+    assert _package(output) == 0
+    for name in ("daily", "weekly"):
+        assert _job(output, name)["schedule"]["pause_status"] == "PAUSED"
+    if manual_first:
+        assert "schedule" not in _job(output, "adhoc")
+    setup = (output / "SETUP.md").read_text(encoding="utf-8")
+    assert "Automatic triggers start `PAUSED` for `daily`, `weekly`." in setup
+
+
 def test_a_failed_dag_still_stops_package_by_default(tmp_path: Path) -> None:
     output = _convert(tmp_path, {"good.py": _GOOD, "bad.py": _BAD})
 
@@ -68,7 +87,7 @@ def test_skip_failed_dags_packages_the_others(tmp_path: Path, capsys: pytest.Cap
     assert _package(output, "--skip-failed-dags") == 0
 
     assert sorted(path.stem for path in (output / "resources").glob("*.yml")) == ["good"]
-    assert _job(output, "good")["schedule"]["pause_status"] == "UNPAUSED"
+    assert _job(output, "good")["schedule"]["pause_status"] == "PAUSED"
     assert "left out 1 Airflow DAG(s) that failed reconciliation" in capsys.readouterr().err
 
 

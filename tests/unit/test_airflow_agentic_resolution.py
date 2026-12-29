@@ -108,7 +108,7 @@ def _candidate(gap: dict, *, source: str = "print('Migrated from Airflow')\n", s
         {
             "name": argument["name"],
             "disposition": "preserved_by_flowx" if argument["preserved_by_flowx"] else "consumed",
-            "rationale": "Flowx preserves task policy." if argument["preserved_by_flowx"] else "Used by notebook code.",
+            "rationale": "flowx preserves task policy." if argument["preserved_by_flowx"] else "Used by notebook code.",
         }
         for argument in gap["arguments"]
     ]

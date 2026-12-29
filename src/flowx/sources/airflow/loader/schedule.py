@@ -132,7 +132,7 @@ def _timedelta_to_periodic(node: ast.expr | None) -> dict[str, object] | None:
         return None
     for unit, unit_seconds in (("WEEKS", 604800), ("DAYS", 86400), ("HOURS", 3600)):
         if total % unit_seconds == 0:
-            return {"kind": "periodic", "interval": total // unit_seconds, "unit": unit, "pause_status": "UNPAUSED"}
+            return {"kind": "periodic", "interval": total // unit_seconds, "unit": unit, "pause_status": "PAUSED"}
     return None
 
 
@@ -240,7 +240,7 @@ def _anchored_delta_schedule(
         "kind": "schedule",
         "quartz_cron_expression": expression,
         "timezone_id": zone_id,
-        "pause_status": "UNPAUSED",
+        "pause_status": "PAUSED",
     }
 
 
@@ -260,14 +260,14 @@ def _schedule_from_interval(
     """
     if interval:
         if interval == "@continuous":
-            return {"kind": "continuous", "pause_status": "UNPAUSED"}
+            return {"kind": "continuous", "pause_status": "PAUSED"}
         quartz: str | None = _CRON_PRESETS.get(interval) or _cron_to_quartz(interval)
         if quartz is not None:
             return {
                 "kind": "schedule",
                 "quartz_cron_expression": quartz,
                 "timezone_id": timezone or "UTC",
-                "pause_status": "UNPAUSED",
+                "pause_status": "PAUSED",
             }
     if start_date is not None:
         anchored = _anchored_delta_schedule(_timedelta_seconds(node), start_date, timezone)
@@ -282,7 +282,7 @@ def _schedule_from_interval(
             "kind": "schedule",
             "quartz_cron_expression": f"0/{total_seconds} * * * * ?",
             "timezone_id": timezone or "UTC",
-            "pause_status": "UNPAUSED",
+            "pause_status": "PAUSED",
         }
     if total_seconds % 60 == 0:
         minutes = total_seconds // 60
@@ -291,7 +291,7 @@ def _schedule_from_interval(
                 "kind": "schedule",
                 "quartz_cron_expression": f"0 0/{minutes} * * * ?",
                 "timezone_id": timezone or "UTC",
-                "pause_status": "UNPAUSED",
+                "pause_status": "PAUSED",
             }
     return None
 
@@ -388,7 +388,7 @@ def _asset_schedule_from_node(
             "kind": "table_update",
             "table_names": table_names,
             "condition": "ANY_UPDATED" if mode in {"leaf", "any"} else "ALL_UPDATED",
-            "pause_status": "UNPAUSED",
+            "pause_status": "PAUSED",
         },
         None,
     )

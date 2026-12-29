@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 
 from flowx.sources.airflow import operators as ops
+from flowx.sources.airflow import templating
+from flowx.sources.airflow.loader.policy import cross_run_dependency_disabled
 
 
 def _expand_group_edges(
@@ -90,7 +92,7 @@ def _root_trigger_sensor(
 
     Only a sensor with no upstreams (the DAG's entry gate) can lift to a file_arrival /
     table_update trigger: mid-DAG sensors are ordering gates within the run and must stay
-    as tasks. The sensor must reach every non-sensor task; otherwise lifting it would gate
+    as tasks. The sensor must reach every other task; otherwise lifting it would gate
     independent work that Airflow did not gate. File sensors win over table sensors when both
     qualify. A table/SQL sensor lifts only when it names a literal table.
     """
@@ -110,8 +112,6 @@ def _root_trigger_sensor(
             stack.extend(adjacency.get(current, ()))
         return descendants
 
-    sensor_vars = {var for var, (_id, operator, _kwargs) in operators.items() if operator.endswith("Sensor")}
-    required = all_task_vars - sensor_vars
     candidates = [
         var
         for var, (_id, operator, _kwargs) in operators.items()
@@ -126,27 +126,50 @@ def _root_trigger_sensor(
     )
     for candidate in candidates:
         descendants = _descendants(candidate)
-        if required <= descendants:
+        if all_task_vars - {candidate} <= descendants:
             return candidate, descendants
     return None
 
 
-def _trigger_from_sensor(operator: str, kwargs: dict[str, ast.expr]) -> dict[str, object] | None:
+_COMMON_DAG_DEFAULTS = frozenset(
+    {"owner", "start_date", "email", "email_on_failure", "email_on_retry", "retries", "retry_delay"}
+)
+
+
+def _trigger_from_sensor(
+    operator: str, sensor_arguments: dict[str, ast.expr], default_args: dict[str, ast.expr]
+) -> dict[str, object] | None:
     """Builds a job-level trigger dict from a single sensor's operator + kwargs.
 
     File sensors (S3/GCS/File/HDFS) -> ``trigger.file_arrival``; table sensors with a literal
     ``table_name`` -> ``trigger.table_update``. Returns None when the sensor can't lift.
     """
+    if templating.unrepresented_retry_policy_arguments(default_args, sensor_arguments):
+        return None
+    # Job metadata and downstream retry policies still apply when the entry sensor becomes a trigger.
+    kwargs = {key: value for key, value in default_args.items() if key not in _COMMON_DAG_DEFAULTS}
+    kwargs.update(sensor_arguments)
+    if cross_run_dependency_disabled(kwargs.get("depends_on_past")):
+        del kwargs["depends_on_past"]
+    # A trigger cannot enforce a sensor's execution deadline.
+    timeout = kwargs.get("execution_timeout")
+    if isinstance(timeout, ast.Constant) and timeout.value is None:
+        del kwargs["execution_timeout"]
+    identity = {"task_id", "dag"}
     if operator in ops.FILE_SENSORS:
-        url = ops.file_sensor_path(kwargs) or "<file_arrival_url>"
-        return {"kind": "file_arrival", "url": url, "pause_status": "UNPAUSED"}
-    if operator in ops.TABLE_SENSORS:
+        if kwargs.keys() - identity - {"bucket_key", "bucket_name", "bucket", "object", "filepath", "filepath_"}:
+            return None
+        url = ops.file_sensor_path(kwargs)
+        if not url or not url.endswith("/"):
+            return None
+        return {"kind": "file_arrival", "url": url, "pause_status": "PAUSED"}
+    if operator in ops.TABLE_SENSORS and not kwargs.keys() - identity - {"table_name"}:
         table_name = ops.literal_str(kwargs.get("table_name"))
-        if table_name is not None:
+        if table_name and "{" not in table_name:
             return {
                 "kind": "table_update",
                 "table_names": [table_name],
                 "condition": "ANY_UPDATED",
-                "pause_status": "UNPAUSED",
+                "pause_status": "PAUSED",
             }
     return None

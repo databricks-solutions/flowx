@@ -30,7 +30,7 @@ _REPRO_CORPUS = {
     "t13_sqlescape.py": [("sqlesc", "verified", 2)],
     "t14_retries.py": [("ret", "verified", 2)],
     "t15_magic.py": [("magic", "verified", 1)],
-    "t16_sensor.py": [("sensor_mid", "verified", 3)],
+    "t16_sensor.py": [("sensor_mid", "verified_with_gaps", 3)],
     "t17_taskflow.py": [("tf", "verified", 3)],
     "t18_xcompush.py": [("deps", "verified", 1)],
     "t19_fncollide.py": [("fnc", "verified", 1)],
@@ -38,7 +38,7 @@ _REPRO_CORPUS = {
     "t21_partialexpand.py": [("pe", "verified_with_gaps", 1)],
     "t22_expandbash.py": [("eb", "verified_with_gaps", 2)],
     "t23_tr2.py": [("tr2", "verified_with_gaps", 5)],
-    "t24_sensorscope.py": [("ss2", "verified", 3)],
+    "t24_sensorscope.py": [("ss2", "verified_with_gaps", 3)],
     "t25_tr3.py": [("tr3", "verified_with_gaps", 4)],
     "t26_loopedge.py": [("le", "verified", 3)],
     "t27_ss.py": [("ss3", "verified_with_gaps", 1)],
@@ -289,10 +289,20 @@ def test_unsupported_and_approximate_trigger_rules_are_explicit(tmp_path: Path, 
 
     assert approximate.tasks[1].depends_on[0].outcome == "NONE_FAILED"
     finding = next(item for item in approximate.not_translatable if item["code"] == "approximated_trigger_rule")
-    assert "every upstream task was skipped or excluded" in finding["message"]
+    assert "all dependencies are excluded" in finding["message"]
 
 
-def test_sensor_lift_requires_full_non_sensor_reachability(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fixture_name", ["t16_sensor.py", "t24_sensorscope.py"])
+def test_mount_sensor_requires_a_storage_mapping(fixture_name: str) -> None:
+    pipeline = load_airflow_dag(_REPROS / fixture_name)
+    wait = next(task for task in pipeline.tasks if task.task_key == "wait")
+    assert pipeline.schedule is None
+    assert isinstance(wait, PlaceholderActivity)
+    assert "volume or cloud path" in wait.comment
+    assert "/mnt/" in wait.raw_definition["source"]
+
+
+def test_sensor_lift_requires_full_reachability(tmp_path: Path) -> None:
     guarded = load_airflow_dag(_REPROS / "t24_sensorscope.py")
     assert guarded.schedule is None
     assert {task.task_key for task in guarded.tasks} == {"wait", "gated", "independent"}
@@ -303,7 +313,7 @@ def test_sensor_lift_requires_full_non_sensor_reachability(tmp_path: Path) -> No
         "from airflow.sensors.filesystem import FileSensor\n"
         "from airflow.operators.bash import BashOperator\n"
         "with DAG(dag_id='dominating', schedule=None) as dag:\n"
-        "    wait = FileSensor(task_id='wait', filepath='/mnt/input')\n"
+        "    wait = FileSensor(task_id='wait', filepath='/Volumes/main/landing/orders/')\n"
         "    work = BashOperator(task_id='work', bash_command='echo work')\n"
         "    wait >> work\n",
         encoding="utf-8",
