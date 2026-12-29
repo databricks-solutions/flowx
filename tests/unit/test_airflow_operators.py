@@ -386,14 +386,15 @@ def test_copy_into_operator_becomes_sql_task():
     assert "COPY INTO bronze.raw" in task.sql
 
 
-def test_table_sensor_lifts_to_table_update_trigger():
+@pytest.mark.parametrize("arguments", ["", ", depends_on_past=False, execution_timeout=None"])
+def test_table_sensor_lifts_to_table_update_trigger(arguments):
     p = _load(
         "from airflow import DAG\n"
         "from airflow.providers.databricks.sensors.databricks_partition import DatabricksPartitionSensor\n"
         "from airflow.operators.python import PythonOperator\n"
         "def w():\n    pass\n"
         "with DAG(dag_id='d') as dag:\n"
-        "    wait = DatabricksPartitionSensor(task_id='wait', table_name='main.silver.events')\n"
+        f"    wait = DatabricksPartitionSensor(task_id='wait', table_name='main.silver.events'{arguments})\n"
         "    go = PythonOperator(task_id='go', python_callable=w)\n"
         "    wait >> go\n"
     )
@@ -2484,7 +2485,16 @@ def test_specific_close_key_retains_poll_interval_and_deadline(monkeypatch):
     assert pauses == [0.5, 0.5]
 
 
-@pytest.mark.parametrize("extra_defaults", ["", "'start_date': datetime(2024, 1, 1),"])
+@pytest.mark.parametrize(
+    "extra_defaults",
+    [
+        "",
+        "'start_date': datetime(2024, 1, 1),",
+        "'depends_on_past': False,",
+        "'depends_on_past': None,",
+        "'execution_timeout': None,",
+    ],
+)
 def test_common_dag_defaults_allow_a_root_sensor_trigger_and_apply_to_downstream_tasks(extra_defaults):
     pipeline = _load(
         "from datetime import datetime, timedelta\n"
@@ -2505,8 +2515,32 @@ def test_common_dag_defaults_allow_a_root_sensor_trigger_and_apply_to_downstream
     publish = _by_key(pipeline)["publish"]
     assert publish.max_retries == 2
     assert publish.min_retry_interval_millis == 300000
-    if not extra_defaults:
+    if "start_date" not in extra_defaults:
         assert pipeline.reconciliation_status == "verified"
+
+
+@pytest.mark.parametrize("dependency", ["True", "get_dependency()"])
+def test_active_or_unresolved_cross_run_dependency_keeps_the_sensor(dependency):
+    pipeline = _load(
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        f"with DAG(dag_id='orders', default_args={{'depends_on_past': {dependency}}}):\n"
+        "    gate = FileSensor(task_id='gate', filepath='/Volumes/main/landing/orders/')\n"
+    )
+    assert pipeline.schedule is None
+    assert "gate" in _by_key(pipeline)
+
+
+def test_inherited_execution_timeout_applies_to_the_sensor():
+    pipeline = _load(
+        "from datetime import timedelta\n"
+        "from airflow import DAG\n"
+        "from airflow.sensors.filesystem import FileSensor\n"
+        "with DAG(dag_id='orders', default_args={'execution_timeout': timedelta(minutes=5)}):\n"
+        "    gate = FileSensor(task_id='gate', filepath='/Volumes/main/landing/orders/')\n"
+    )
+    assert pipeline.schedule is None
+    assert _by_key(pipeline)["gate"].timeout_seconds == 300
 
 
 @pytest.mark.parametrize("inherited", [True, False])
@@ -2523,7 +2557,9 @@ def test_explicit_poke_interval_prevents_lifting_even_at_the_default_value(inher
     assert "POKE_INTERVAL = 60" in _by_key(pipeline)["wait"].generated_source
 
 
-@pytest.mark.parametrize("defaults", ["{'soft_fail': True}", "{'retries': get_retries()}"])
+@pytest.mark.parametrize(
+    "defaults", ["{'soft_fail': True}", "{'retries': get_retries()}", "{'execution_timeout': limit()}"]
+)
 def test_inherited_sensor_policy_requiring_review_blocks_lifting(defaults):
     pipeline = _load(
         "from airflow import DAG\n"

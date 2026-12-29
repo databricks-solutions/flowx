@@ -6,6 +6,7 @@ import ast
 
 from flowx.sources.airflow import operators as ops
 from flowx.sources.airflow import templating
+from flowx.sources.airflow.loader.policy import cross_run_dependency_disabled
 
 
 def _expand_group_edges(
@@ -148,6 +149,12 @@ def _trigger_from_sensor(
     # Job metadata and downstream retry policies still apply when the entry sensor becomes a trigger.
     kwargs = {key: value for key, value in default_args.items() if key not in _COMMON_DAG_DEFAULTS}
     kwargs.update(sensor_arguments)
+    if cross_run_dependency_disabled(kwargs.get("depends_on_past")):
+        del kwargs["depends_on_past"]
+    # A trigger cannot enforce a sensor's execution deadline.
+    timeout = kwargs.get("execution_timeout")
+    if isinstance(timeout, ast.Constant) and timeout.value is None:
+        del kwargs["execution_timeout"]
     identity = {"task_id", "dag"}
     if operator in ops.FILE_SENSORS:
         if kwargs.keys() - identity - {"bucket_key", "bucket_name", "bucket", "object", "filepath", "filepath_"}:
